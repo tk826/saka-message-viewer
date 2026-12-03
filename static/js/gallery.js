@@ -2,10 +2,11 @@
 /* ==========================================================================
    メディアギャラリーパネル
    ========================================================================== */
-import { qs, ce, escapeHtml, fetchJson, toast, formatLastTs, formatTime, isDevMode, makeKeyboardClickable } from "./utils.js";
+import { qs, ce, escapeHtml, fetchJson, formatLastTs, formatTime, isDevMode, makeKeyboardClickable } from "./utils.js";
 import { applyNicknamePlaceholder } from "./display-prefs.js";
 import { Sidebar } from "./sidebar.js";
 import { openLightbox } from "./lightbox.js";
+import { MainTabs } from "./main-tabs.js";
 
 export const GalleryPanel = {
   loading: false,
@@ -19,10 +20,11 @@ export const GalleryPanel = {
   // 一覧の世代。reload のたびに進め、応答が届いた時点で変わっていればその応答は捨てる
   // (種別・期間を素早く切り替えたとき、後から届いた古い応答で一覧やカーソルを上書きしない)
   _gen: 0,
+  // 今の一覧がどのメンバーのものか。タブに戻ったとき同じなら読み直さずにスクロール位置ごと残す
+  _loadedMember: null,
 
   init() {
-    qs("#galleryBtn").addEventListener("click", () => this.toggle());
-    qs(".gallery-close").addEventListener("click", () => this.close());
+    MainTabs.onActivate("gallery", () => this.activate());
     qs("#galleryBody").addEventListener("scroll", () => this.onScroll());
     for (const btn of document.querySelectorAll(".gallery-filter-btn")) {
       btn.addEventListener("click", () => this.setKind(btn.dataset.kind, btn));
@@ -32,29 +34,15 @@ export const GalleryPanel = {
     qs("#galleryDateClearBtn").addEventListener("click", () => this.clearDateRange());
   },
 
-  toggle() {
-    const panel = qs("#galleryPanel");
-    if (panel.classList.contains("hidden")) {
-      this.open();
-    } else {
-      this.close();
-    }
+  activate() {
+    if (this._loadedMember && this._loadedMember === Sidebar.selectedMember) return;
+    this.reload();
   },
 
-  async open() {
-    if (!Sidebar.selectedMember) {
-      toast("先にメンバーを選択してください", true);
-      return;
-    }
-    qs("#searchPanel").classList.add("hidden");
-    qs("#calendarPanel").classList.add("hidden");
-    qs("#favoritesPanel").classList.add("hidden");
-    qs("#galleryPanel").classList.remove("hidden");
-    await this.reload();
-  },
-
-  close() {
-    qs("#galleryPanel").classList.add("hidden");
+  // 取り込みでメディアが増えたときに呼ぶ。表示中ならすぐ、そうでなければ次にタブを開いたときに読み直す
+  invalidate() {
+    this._loadedMember = null;
+    if (MainTabs.current === "gallery") this.reload();
   },
 
   setKind(kind, btnEl) {
@@ -90,9 +78,17 @@ export const GalleryPanel = {
     this.hasMore = true;
     this.oldestTs = null;
     this.oldestId = null;
+    this._loadedMember = Sidebar.selectedMember;
     const grid = qs("#galleryGrid");
-    grid.innerHTML = `<div class="hint">読み込み中...</div>`;
     qs("#galleryLoadSentinel").classList.add("hidden");
+    qs("#galleryBody").scrollTop = 0;
+    if (!Sidebar.selectedMember) {
+      // 種別・期間の絞り込みはメンバー未選択でも操作できるため、ここで止める
+      this.hasMore = false;
+      grid.innerHTML = `<div class="hint">先にメンバーを選択してください</div>`;
+      return;
+    }
+    grid.innerHTML = `<div class="hint">読み込み中...</div>`;
     try {
       const items = await this.fetchPage(gen);
       if (items == null) return; // 後から読み込み直した
@@ -106,6 +102,7 @@ export const GalleryPanel = {
       if (gen !== this._gen) return;
       console.error(e);
       grid.innerHTML = `<div class="hint">読み込みに失敗しました: ${escapeHtml(e.message)}</div>`;
+      this._loadedMember = null; // 次にタブを開いたときに読み直す
     }
   },
 
@@ -205,7 +202,6 @@ export const GalleryPanel = {
     jumpBtn.textContent = "→";
     jumpBtn.addEventListener("click", async (e) => {
       e.stopPropagation();
-      this.close();
       const { App } = await import("./app.js");
       App.jumpToMessage(msg.member, msg.ts, msg.msg_id);
     });
@@ -234,7 +230,6 @@ export const GalleryPanel = {
         if (isDevMode()) {
           console.info("[GalleryPanel] clicked item", { msg_id: msg.msg_id, ts: msg.ts, kind: msg.kind, member: msg.member });
         }
-        this.close();
         const { App } = await import("./app.js");
         App.jumpToMessage(msg.member, msg.ts, msg.msg_id);
       }

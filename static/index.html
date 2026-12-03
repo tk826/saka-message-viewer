@@ -165,9 +165,6 @@ body {
 }
 .icon-btn:hover { background: var(--hover); }
 
-/* お気に入りボタンはライト/ダーク両方で視認しやすい落ち着いた黄色にする */
-#favoritesBtn { color: var(--favorite-star); }
-
 .btn {
   background: var(--accent);
   color: var(--accent-text);
@@ -496,12 +493,72 @@ body {
   text-align: center;
 }
 
-#timelineWrap {
+/* ---------------- メイン領域のタブ (メッセージ / 検索結果 / メディア / お気に入り) ---------------- */
+#mainTabs {
+  display: flex;
+  gap: 2px;
+  padding: 0 12px;
+  background: var(--panel-bg);
+  border-bottom: 1px solid var(--panel-border);
+  /* 画面が狭くてタブが収まらないときは、折り返さずに横へスクロールする */
+  overflow-x: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar) transparent;
+  flex-shrink: 0;
+}
+
+.main-tab {
+  white-space: nowrap;
+  padding: 9px 14px;
+  border: none;
+  background: transparent;
+  color: var(--text-sub);
+  font-size: 0.8125rem;
+  cursor: pointer;
+  border-bottom: 2px solid transparent;
+}
+.main-tab:hover { color: var(--text); }
+.main-tab.active {
+  color: var(--text);
+  font-weight: 600;
+  border-bottom-color: var(--accent);
+}
+
+#mainViews {
   flex: 1;
   min-height: 0;
   position: relative;
+}
+
+/* 各タブの中身は同じ大きさで重ねて置き、見せないものは visibility で隠す。
+   display:none にするとタイムラインのスクロール位置が失われたり、高さ0になったことで
+   ResizeObserver や「上端に近ければ古いメッセージを読む」処理が誤って動いたりするため。 */
+.main-view {
+  position: absolute;
+  inset: 0;
   display: flex;
   flex-direction: column;
+  visibility: hidden;
+}
+.main-view.active { visibility: visible; }
+
+.main-view-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-color: var(--scrollbar) transparent;
+}
+
+/* 検索結果・お気に入りは横いっぱいだと読みにくいため、中央に寄せて幅を抑える */
+.main-view-body.list-view {
+  padding: 10px max(12px, calc((100% - 820px) / 2));
+}
+.main-view-body.list-view > * {
+  background: var(--panel-bg);
+}
+.main-view-body.list-view > .hint {
+  background: transparent;
+  padding: 16px 4px;
 }
 
 #timeline {
@@ -796,7 +853,7 @@ body {
   outline-offset: 2px;
 }
 
-/* ---------------- Panels (calendar / search) ---------------- */
+/* ---------------- 日付ジャンプの小窓 ---------------- */
 .panel {
   position: absolute;
   top: 8px;
@@ -1074,10 +1131,6 @@ body {
 }
 
 /* ---------------- メディアギャラリーパネル ---------------- */
-#galleryPanel {
-  max-width: 720px;
-}
-
 .gallery-filter-row {
   display: flex;
   gap: 6px;
@@ -1420,7 +1473,7 @@ body {
   .msg-row-main { max-width: 100%; }
   .msg-row-comment { width: 100%; }
   .panel { max-width: none; }
-  #galleryPanel { max-width: none; }
+  .main-tab { padding: 9px 10px; }
   #searchFrom, #searchTo { max-width: 110px; }
 }
 </style>
@@ -1445,8 +1498,6 @@ body {
 
     <div id="headerActions">
       <button id="calendarBtn" class="icon-btn" title="日付ジャンプ">&#128197;</button>
-      <button id="favoritesBtn" class="icon-btn" title="お気に入り">&#9733;</button>
-      <button id="galleryBtn" class="icon-btn" title="メディアギャラリー">&#128444;&#65039;</button>
       <button id="reindexBtn" class="btn">更新</button>
       <button id="settingsBtn" class="icon-btn" title="設定">&#9881;&#65039;</button>
     </div>
@@ -1476,63 +1527,62 @@ body {
     </aside>
 
     <main id="main">
-      <div id="calendarPanel" class="panel hidden">
-        <div class="panel-header">
-          <span>
-            <button id="calendarBackBtn" class="btn btn-ghost calendar-back hidden" title="月一覧に戻る">&#8592;</button>
-            <span id="calendarTitle">日付ジャンプ</span>
-          </span>
-          <button class="btn btn-ghost calendar-close" title="閉じる">&times;</button>
-        </div>
-        <div id="calendarBody" class="panel-body"></div>
+      <div id="mainTabs" role="tablist" aria-label="表示の切り替え">
+        <button type="button" class="main-tab active" role="tab" id="mainTab-timeline" data-view="timeline" aria-controls="timelineWrap" aria-selected="true">メッセージ</button>
+        <button type="button" class="main-tab" role="tab" id="mainTab-search" data-view="search" aria-controls="searchView" aria-selected="false" tabindex="-1">検索結果</button>
+        <button type="button" class="main-tab" role="tab" id="mainTab-gallery" data-view="gallery" aria-controls="galleryView" aria-selected="false" tabindex="-1">メディア</button>
+        <button type="button" class="main-tab" role="tab" id="mainTab-favorites" data-view="favorites" aria-controls="favoritesView" aria-selected="false" tabindex="-1">お気に入り</button>
       </div>
 
-      <div id="searchPanel" class="panel hidden">
-        <div class="panel-header">
-          <span id="searchResultTitle">検索結果</span>
-          <button class="btn btn-ghost search-close" title="閉じる">&times;</button>
+      <div id="mainViews">
+        <div id="timelineWrap" class="main-view active" role="tabpanel" aria-labelledby="mainTab-timeline">
+          <div id="emptyState" class="empty-state">
+            <p>左のメンバー一覧から会話を選択してください。</p>
+          </div>
+          <div id="stickyDateSep" class="hidden"></div>
+          <div id="timeline" class="hidden"></div>
+          <button type="button" id="scrollBottomBtn" class="hidden" title="最新へ" aria-label="最新のメッセージへ">&#8595;</button>
         </div>
-        <div id="searchResultBody" class="panel-body"></div>
-      </div>
 
-      <div id="favoritesPanel" class="panel hidden">
-        <div class="panel-header">
-          <span id="favoritesTitle">お気に入り</span>
-          <button class="btn btn-ghost favorites-close" title="閉じる">&times;</button>
+        <div id="searchView" class="main-view" role="tabpanel" aria-labelledby="mainTab-search" inert>
+          <div id="searchResultBody" class="main-view-body list-view">
+            <div class="hint">上の検索バーで検索すると、ここに結果が表示されます。</div>
+          </div>
         </div>
-        <div id="favoritesBody" class="panel-body"></div>
-      </div>
 
-      <div id="galleryPanel" class="panel hidden">
-        <div class="panel-header">
-          <span id="galleryTitle">メディアギャラリー</span>
-          <button class="btn btn-ghost gallery-close" title="閉じる">&times;</button>
+        <div id="galleryView" class="main-view" role="tabpanel" aria-labelledby="mainTab-gallery" inert>
+          <div class="gallery-filter-row">
+            <button class="gallery-filter-btn active" data-kind="">すべて</button>
+            <button class="gallery-filter-btn" data-kind="image">画像</button>
+            <button class="gallery-filter-btn" data-kind="video">動画</button>
+            <button class="gallery-filter-btn" data-kind="audio">音声</button>
+          </div>
+          <div class="gallery-filter-row gallery-date-row">
+            <input type="date" id="galleryFrom" title="開始日">
+            <span class="range-sep">〜</span>
+            <input type="date" id="galleryTo" title="終了日">
+            <button id="galleryDateClearBtn" class="btn btn-ghost gallery-date-clear hidden" title="日付絞り込みを解除">&times;</button>
+          </div>
+          <div id="galleryBody" class="main-view-body">
+            <div id="galleryGrid"></div>
+            <div id="galleryLoadSentinel" class="load-sentinel hidden"></div>
+          </div>
         </div>
-        <div class="gallery-filter-row">
-          <button class="gallery-filter-btn active" data-kind="">すべて</button>
-          <button class="gallery-filter-btn" data-kind="image">画像</button>
-          <button class="gallery-filter-btn" data-kind="video">動画</button>
-          <button class="gallery-filter-btn" data-kind="audio">音声</button>
-        </div>
-        <div class="gallery-filter-row gallery-date-row">
-          <input type="date" id="galleryFrom" title="開始日">
-          <span class="range-sep">〜</span>
-          <input type="date" id="galleryTo" title="終了日">
-          <button id="galleryDateClearBtn" class="btn btn-ghost gallery-date-clear hidden" title="日付絞り込みを解除">&times;</button>
-        </div>
-        <div id="galleryBody" class="panel-body">
-          <div id="galleryGrid"></div>
-          <div id="galleryLoadSentinel" class="load-sentinel hidden"></div>
-        </div>
-      </div>
 
-      <div id="timelineWrap">
-        <div id="emptyState" class="empty-state">
-          <p>左のメンバー一覧から会話を選択してください。</p>
+        <div id="favoritesView" class="main-view" role="tabpanel" aria-labelledby="mainTab-favorites" inert>
+          <div id="favoritesBody" class="main-view-body list-view"></div>
         </div>
-        <div id="stickyDateSep" class="hidden"></div>
-        <div id="timeline" class="hidden"></div>
-        <button type="button" id="scrollBottomBtn" class="hidden" title="最新へ" aria-label="最新のメッセージへ">&#8595;</button>
+
+        <div id="calendarPanel" class="panel hidden">
+          <div class="panel-header">
+            <span>
+              <button id="calendarBackBtn" class="btn btn-ghost calendar-back hidden" title="月一覧に戻る">&#8592;</button>
+              <span id="calendarTitle">日付ジャンプ</span>
+            </span>
+            <button class="btn btn-ghost calendar-close" title="閉じる">&times;</button>
+          </div>
+          <div id="calendarBody" class="panel-body"></div>
+        </div>
       </div>
     </main>
   </div>

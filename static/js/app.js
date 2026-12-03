@@ -17,6 +17,7 @@ import { Settings } from "./settings.js";
 import { Reindex } from "./reindex.js";
 import { Favorites } from "./favorites.js";
 import { closeLightbox } from "./lightbox.js";
+import { MainTabs } from "./main-tabs.js";
 
 export const App = {
   async init() {
@@ -24,6 +25,7 @@ export const App = {
     DisplayPrefs.init();
     LazyMedia.init();
     Timeline.init();
+    MainTabs.init();
     Search.init();
     CalendarPanel.init();
     FavoritesPanel.init();
@@ -39,10 +41,7 @@ export const App = {
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         closeLightbox();
-        Search.close();
         CalendarPanel.close();
-        FavoritesPanel.close();
-        GalleryPanel.close();
         Settings.closeByEscape();
       }
     });
@@ -56,10 +55,9 @@ export const App = {
   async selectMember(member) {
     Sidebar.setSelected(member);
     Timeline.setHighlightTerms([]);
-    Search.close();
     CalendarPanel.close();
-    FavoritesPanel.close();
-    GalleryPanel.close();
+    // メディア・お気に入りタブは次に開いたときにメンバーの違いを見て読み直す。検索結果はそのまま残す
+    MainTabs.show("timeline");
     await Favorites.loadForMember(member);
     await Timeline.loadInitial(member, null);
   },
@@ -72,6 +70,7 @@ export const App = {
         return;
       }
       Sidebar.setSelected(member);
+      MainTabs.show("timeline");
       if (member !== Favorites._loadedMember) await Favorites.loadForMember(member);
       Timeline.setHighlightTerms([]);
       await Timeline.loadInitial(member, data.ts);
@@ -84,6 +83,7 @@ export const App = {
   // highlightTerms: 検索結果から飛んできた場合の強調表示対象の語
   async jumpToMessage(member, ts, msgId = null, highlightTerms = []) {
     Sidebar.setSelected(member);
+    MainTabs.show("timeline");
     if (member !== Favorites._loadedMember) await Favorites.loadForMember(member);
     Timeline.setHighlightTerms(highlightTerms);
     await Timeline.loadInitial(member, ts, msgId);

@@ -8,6 +8,7 @@ import { Sidebar } from "./sidebar.js";
 import { Favorites } from "./favorites.js";
 import { Timeline } from "./timeline.js";
 import { buildCommentEditor } from "./comments.js";
+import { MainTabs } from "./main-tabs.js";
 
 export const FavoritesPanel = {
   loading: false,
@@ -18,49 +19,39 @@ export const FavoritesPanel = {
   // 一覧の世代。reload のたびに進め、応答が届いた時点で変わっていればその応答は捨てる
   // (追加読み込み中に閉じて開き直したとき・別のメンバーで開き直したときに、前の一覧の続きを混ぜない)
   _gen: 0,
+  // 今の一覧がどのメンバー・どの時点(Favorites.rev)のものか。
+  // タブに戻ったとき、変わっていなければ読み直さずにスクロール位置ごと残す
+  _loadedMember: null,
+  _loadedRev: -1,
 
   init() {
-    qs("#favoritesBtn").addEventListener("click", () => this.toggle());
-    qs(".favorites-close").addEventListener("click", () => this.close());
     qs("#favoritesBody").addEventListener("scroll", () => this.onScroll());
+    MainTabs.onActivate("favorites", () => this.activate());
   },
 
-  toggle() {
-    const panel = qs("#favoritesPanel");
-    if (panel.classList.contains("hidden")) {
-      this.open();
-    } else {
-      this.close();
-    }
-  },
-
-  async open() {
-    // ギャラリーと同様、選択中メンバーが無いと何を表示すべきか決まらないため開かない
-    if (!Sidebar.selectedMember) {
-      toast("先にメンバーを選択してください", true);
+  activate() {
+    const member = Sidebar.selectedMember;
+    if (!member) {
+      ++this._gen; // 読み込み途中の応答は捨てる
+      this._loadedMember = null;
+      qs("#favoritesBody").innerHTML = `<div class="hint">先にメンバーを選択してください</div>`;
       return;
     }
-    // 他パネルと同時に開かない
-    qs("#searchPanel").classList.add("hidden");
-    qs("#calendarPanel").classList.add("hidden");
-    qs("#galleryPanel").classList.add("hidden");
-    qs("#favoritesPanel").classList.remove("hidden");
-    qs("#favoritesTitle").textContent = `お気に入り — ${Sidebar.selectedMember}`;
-    await this.reload();
-  },
-
-  close() {
-    qs("#favoritesPanel").classList.add("hidden");
+    if (member === this._loadedMember && Favorites.rev === this._loadedRev) return;
+    this.reload();
   },
 
   async reload() {
     const gen = ++this._gen;
+    this._loadedMember = Sidebar.selectedMember;
+    this._loadedRev = Favorites.rev;
     this.loading = false;
     this.hasMore = true;
     this.oldestCreatedAt = null;
     this.oldestRowid = null;
     const body = qs("#favoritesBody");
     body.innerHTML = `<div class="hint">読み込み中...</div>`;
+    body.scrollTop = 0;
     try {
       const data = await fetchJson(`/api/favorites?limit=${this.PAGE_SIZE}&member=${encodeURIComponent(Sidebar.selectedMember)}`);
       if (gen !== this._gen) return;
@@ -70,6 +61,7 @@ export const FavoritesPanel = {
       if (gen !== this._gen) return;
       console.error(e);
       body.innerHTML = `<div class="hint">読み込みに失敗しました: ${escapeHtml(e.message)}</div>`;
+      this._loadedMember = null; // 次にタブを開いたときに読み直す
       return;
     }
     this.showEmptyHintIfDone();
@@ -186,7 +178,6 @@ export const FavoritesPanel = {
     item.appendChild(unfavBtn);
 
     item.addEventListener("click", async () => {
-      this.close();
       const { App } = await import("./app.js");
       App.jumpToMessage(f.member, f.ts, f.msg_id);
     });

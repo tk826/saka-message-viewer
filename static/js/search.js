@@ -5,6 +5,7 @@
 import { qs, ce, escapeHtml, fetchJson, toast, formatLastTs, formatTime, sanitizeSnippet, isImeComposing, makeKeyboardClickable } from "./utils.js";
 import { applyNicknamePlaceholderHtml } from "./display-prefs.js";
 import { Sidebar } from "./sidebar.js";
+import { MainTabs } from "./main-tabs.js";
 
 export const Search = {
   PAGE_SIZE: 100,
@@ -28,7 +29,6 @@ export const Search = {
       // 日本語入力の変換を確定する Enter では検索しない
       if (e.key === "Enter" && !isImeComposing(e)) this.run();
     });
-    qs(".search-close").addEventListener("click", () => this.close());
   },
 
   async run() {
@@ -59,13 +59,11 @@ export const Search = {
     this._shown = 0;
     this._total = 0;
 
-    const panel = qs("#searchPanel");
     const body = qs("#searchResultBody");
-    panel.classList.remove("hidden");
-    qs("#calendarPanel").classList.add("hidden");
-    qs("#favoritesPanel").classList.add("hidden");
-    qs("#galleryPanel").classList.add("hidden");
+    MainTabs.show("search");
+    MainTabs.setLabel("search", "検索結果");
     body.innerHTML = `<div class="hint">検索中...</div>`;
+    body.scrollTop = 0;
 
     try {
       const data = await fetchJson(`/api/search?${params.toString()}`);
@@ -114,7 +112,7 @@ export const Search = {
     const shown = this._shown;
     const total = this._total;
     const countText = total > shown ? `${shown}/${total}件` : `${total}件`;
-    qs("#searchResultTitle").textContent = `検索結果 (${countText})`;
+    MainTabs.setLabel("search", `検索結果 (${countText})`);
   },
 
   async loadMore() {
@@ -152,16 +150,12 @@ export const Search = {
     item.appendChild(meta);
     item.appendChild(snippet);
     item.addEventListener("click", async () => {
-      this.close();
+      // 結果一覧はタブに残るため、閉じずにそのままメッセージのタブへ移る
       const { App } = await import("./app.js");
       // ジャンプ先のタイムラインでも検索語を強調したまま見せる
       App.jumpToMessage(r.member, r.ts, r.msg_id, this.lastTerms);
     });
     makeKeyboardClickable(item, `${r.member} ${formatLastTs(r.ts)} ${formatTime(r.ts)} のメッセージへ移動`);
     return item;
-  },
-
-  close() {
-    qs("#searchPanel").classList.add("hidden");
   },
 };

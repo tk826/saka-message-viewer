@@ -5,6 +5,7 @@
 import { qs, fetchJson, toast } from "./utils.js";
 import { Sidebar } from "./sidebar.js";
 import { Timeline } from "./timeline.js";
+import { GalleryPanel } from "./gallery.js";
 
 const PHASE_LABELS = {
   scanning: "走査中...",
@@ -177,7 +178,8 @@ export const Reindex = {
     } else {
       this.hideBar();
       toast("更新が完了しました");
-      // メンバー一覧・現在のタイムラインを再読み込み (新しいデータが入っているため)
+      // メンバー一覧・現在のタイムライン・メディア一覧を再読み込み (新しいデータが入っているため)
+      GalleryPanel.invalidate();
       Sidebar.load().then(() => {
         if (Sidebar.selectedMember) {
           return Timeline.loadInitial(Sidebar.selectedMember, null);

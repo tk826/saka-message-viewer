@@ -34,9 +34,6 @@ export const CalendarPanel = {
       toast("先にメンバーを選択してください", true);
       return;
     }
-    qs("#searchPanel").classList.add("hidden");
-    qs("#favoritesPanel").classList.add("hidden");
-    qs("#galleryPanel").classList.add("hidden");
     qs("#calendarPanel").classList.remove("hidden");
     await this.renderMonths();
   },

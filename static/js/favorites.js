@@ -8,6 +8,7 @@ export const Favorites = {
   ids: new Set(),        // 現在選択中メンバーの msg_id 集合 (★の初期状態反映用)
   _loadedMember: null,   // ids がどのメンバー分か (同一メンバーへの再ジャンプで再取得を省くため)
   _seq: 0,               // 要求の通し番号。最後に出した要求の応答だけを反映する
+  rev: 0,                // ★の付け外しのたびに進める(お気に入りタブが一覧を読み直すかの判断用)
 
   async loadForMember(member) {
     const seq = ++this._seq;
@@ -44,6 +45,7 @@ export const Favorites = {
         await fetchJson(`/api/favorites?member=${encodeURIComponent(member)}&msg_id=${id}`, { method: "DELETE" });
         this.ids.delete(id);
       }
+      this.rev++;
       if (btnEl) this.applyBtnState(btnEl, nowFav);
     } catch (e) {
       console.error(e);
