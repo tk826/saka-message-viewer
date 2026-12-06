@@ -16,7 +16,7 @@
 | Hostヘッダ | ポートを除いた名前が `localhost` / `127.0.0.1` / `[::1]` 以外は **403 `{"detail":"invalid host"}`** |
 | Sec-Fetch-Site | `cross-site`/`same-site` は、`GET` かつ `Sec-Fetch-Mode: navigate` かつ `Sec-Fetch-Dest` が無いか `document` のとき以外は **403**（`cross-site request rejected`。他サイトの iframe への読み込みも拒否） |
 | 埋め込み | すべての応答に `X-Frame-Options: DENY` と `Content-Security-Policy: frame-ancestors 'none'`（クリックジャッキング対策） |
-| Origin | `GET/HEAD/OPTIONS` 以外で `Origin` があり、`http://{Hostヘッダ}` と不一致なら **403**。`Origin` 無しは通す |
+| Origin | `GET/HEAD/OPTIONS` 以外で `Origin` があり、`http://{Hostヘッダ}` と不一致なら **403**。`Origin` 無しは通す（CLI・curl・テストからの呼び出しのため）。**既知の限界**: `Sec-Fetch-Site` も `Origin` も送らない古いブラウザからの他サイト発の変更系リクエストは防げない。現行の主要ブラウザは他サイト発の `POST` 等に必ず `Origin` を付け、`PUT`/`DELETE` や JSON の送信は事前確認（CORS を許可していないので失敗）が要るため、実害は小さいと判断している |
 | 静的 | `GET /` → `static/index.html`、`/static/js/*` → `static/js/` |
 | HEAD | GET のルートは `HEAD` も受ける（本文なしで200/206） |
 | is_dev | 設定ファイル名が `config-dev.json` のとき true（1秒以上かかったリクエストをログに出す） |
@@ -75,7 +75,7 @@ SQLite の変数上限（32766）に対し、最大件数は limit(≤500) な�
 `SELECT member, group_, COUNT(*), MAX(ts) FROM messages GROUP BY member, group_ ORDER BY last_ts DESC` → 配列 `{member,group,count,last_ts}`。
 
 ### GET /api/messages
-`member`必須, `limit` 1–500（既定50）, `before`/`after`/`before_id`/`after_id` は int。**`before` と `after` の両方指定は 400**。
+`member`必須, `limit` 1–500（既定50）, `before`/`after`/`before_id`/`after_id` は int。**`before` と `after` の両方指定は 400**。`before_id` だけ（`before` 無し）・`after_id` だけ（`after` 無し）も 400
 - 並びは `(ts, msg_id)`（同じ秒の中も msg_id 順）
 - 指定なし: 新しい方から `limit` 件を取り、**昇順に並べ直して**返す
 - `before`: `ts < before`（`before_id` があれば `ts < b OR (ts = b AND msg_id < id)`）の新しい方から `limit` 件、昇順で返す
@@ -126,6 +126,7 @@ SQLite の変数上限（32766）に対し、最大件数は limit(≤500) な�
 ### お気に入り
 - `POST /api/favorites` body `{member,msg_id}`: 空/`msg_id`無しは400、型が違えば400（下記「ボディの解釈」）。
   メッセージ不在は404。`INSERT OR IGNORE`、`created_at`=現在秒。応答 `{"status":"ok","favorited":true}`
+  メッセージの存在確認から書き込みまでは、メンバー削除・初期化と排他する（`PUT /api/comments` も同じ。下記「DELETE /api/members」）
 - `DELETE /api/favorites?member&msg_id` → `{"status":"ok","favorited":false}`（存在しなくても200）
 - `GET /api/favorites?member?&before?&before_rowid?&limit(1–200,既定50)` → `{"favorites":[…], "next_before", "next_before_rowid", "has_more"}`。
   並びは `created_at DESC, rowid DESC`。`next_before` / `next_before_rowid` はこのページで読んだ最後の行（0件なら null）で、
@@ -149,7 +150,7 @@ body `{member,msg_id,comment}`。`comment` の空文字/省略/null は**削除*
 ### 非表示メンバー / 並び順
 - `GET /api/hidden-members` → `{"members":[…]}`（名前昇順）。`PUT` body `{member,hidden}`: `member` 空は400。
   応答 `{"status":"ok","member","hidden"}`
-- `GET /api/member-order` → `{"members":[…]}`（`position, member` 順）。`PUT` body `{members:[…]}`: 配列以外/文字列以外の要素/空要素/重複は400。
+- `GET /api/member-order` → `{"members":[…]}`（`position, member` 順）。`PUT` body `{members:[…]}`: 配列以外/文字列以外の要素/空要素/重複、**1001件以上**は400（何も変えない）。
   **全置換**（DELETE→INSERT）。応答 `{"status":"ok","count"}`
 
 ### GET /media/{path}, /thumbs/{path}
@@ -176,6 +177,7 @@ body `{member,msg_id,comment}`。`comment` の空文字/省略/null は**削除*
   - `N-` → `N..size-1`。`end` は `size-1` に丸める
   - `start > end` または `start >= size` → **416** + `Content-Range: bytes */{size}`
   - 成功は **206** + `Content-Range: bytes s-e/size`。ストリーミングで返す（動画を丸ごとメモリに載せない）
+  - 本文の送信は同時に64本まで（`/media`・`/thumbs` の合計）。超えた分は先の送信が終わるまで待つ。送信中は1本ごとに処理スレッドを1つ使うため、遅いクライアントが大量に繋いでも DB などの処理のスレッドを使い切らないようにしている
   - 前方一致なので `bytes=0-4,10-12`（複数範囲）は先頭のみ、`bytes=2-3xyz` も 2-3 として扱う。
     `bytes=` は大文字小文字を区別（`BYTES=` は416）。巨大な数値は飽和させて同じ判定にする。0バイトのファイルは全体取得200、Range指定は416
   - `tower-http::ServeFile` は 416 の本文・`-N` の超過・不正ヘッダの扱いがこの仕様と異なるため、自前で実装している
@@ -187,7 +189,7 @@ body `{member,msg_id,comment}`。`comment` の空文字/省略/null は**削除*
 
 ### GET/POST /api/settings
 - GET: `{"root": 文字列|null, "configured": bool, "is_dev": bool, "ffmpeg_available": bool, "ffmpeg_path": 文字列|null, "root_env_override": bool}`
-- POST body `{root}`: 前後の空白を除いて 空→400、**絶対パスでない→400**、存在しない/ディレクトリでない→400。
+- POST body `{root}`: 文字列以外（数値・真偽値・配列など）→400 `root は文字列で指定してください`。前後の空白を除いて 空（`null`・省略を含む）→400、**絶対パスでない→400**、存在しない/ディレクトリでない→400。
   成功時 設定ファイル（`config-dev.json` 使用中はそちら）の `root` を、前後の空白を除いた入力のまま書き換え（他のキーと順序は保つ。2スペースのインデント + 末尾改行。書けなければ500）、
   差分取り込みを**バックグラウンドで開始**する。
   自/他プロセスの取り込み・メンバー削除・初期化の最中は**保存せずに** 409 `{"status":"already_running"[, "detail":"index process pid=N is running"]}`
@@ -243,6 +245,8 @@ reset同様に実行中は409、処理の間は `.index.lock` を握る。`messa
 thumbs.db（サムネ・印を1トランザクション）の順に消す。途中で失敗すると500だが、メッセージが残っている限りメンバーは一覧に出たままなので、もう一度削除すれば最後まで消せる。
 応答 `{"status":"ok","member","deleted_messages": 件数}`。存在しないメンバーでも 200（0件）。**root側のファイルは触らない**。
 表示設定（`hidden_members`/`member_order`）は消さない。
+削除の間は、お気に入りの追加・コメントの更新（存在確認から書き込みまで）と排他する。書きかけのものは削除の前に終わるのを待ち、
+新しく来たものは削除の後に処理されて404になる（確認の後に削除が割り込むと、消えたメッセージへの行が孤児として残るため）。初期化も同じ。
 検索索引の行を残すと、SQLite が削除後に最大 rowid を再利用したときに、再取り込みで rowid が衝突したり、
 削除済みの本文で無関係なメッセージがヒットしたりするため、同じトランザクションで消す。
 
@@ -265,7 +269,7 @@ thumbs.db（サムネ・印を1トランザクション）の順に消す。途�
   また、フォルダが無くなったメンバーは走査対象にならないので、全期間の取り込みでも `missing=1` にならない。
   **読めなかったフォルダ**（ネットワークドライブの瞬断・権限・同期ソフトのロックなど）の範囲も判定しない: メンバーフォルダが読めなければ
   そのメンバーは判定せず、年・月フォルダや項目の一部が読めなければ、読めた月だけを判定する（`full` でも全期間扱いにしない）
-- 走査パターン4種（グループ有無 × `{YYYY}/{YYYYMM}/`有無）。`incremental` は直近 `incremental_months` ヶ月（ローカル時刻基準）のフォルダのみ。
+- 走査パターン4種（グループ有無 × `{YYYY}/{YYYYMM}/`有無）。`incremental` は直近 `incremental_months` ヶ月（ローカル時刻基準。1200ヶ月で頭打ち）のフォルダのみ。
   まだ取り込んだことの無いメンバーは全期間を走査する
 - **走査順**: 取り込み順が rowid を決め、同じ秒のメッセージの検索順に効く。ディレクトリと直下ファイルは名前順
   （Windows は大文字小文字を区別しない）、月ディレクトリ内のファイルは OS が返す順のまま

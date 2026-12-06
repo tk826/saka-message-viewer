@@ -191,6 +191,24 @@ fn free_port() -> u16 {
 }
 
 /// data/server_log.txt にある起動の区切り行の数。サーバは bind に成功した直後にこの行を書く。
+/// 前回までのテストで残ったサンドボックス(失敗したテストは調査用に残す)のうち、古いものを消す。
+/// 名前の PID では生死を確かめられない(再利用される)ため、最後の更新から1日たったものだけを対象にする。
+fn sweep_stale_sandboxes() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    let mine = format!("mv_apitest_{}_", std::process::id());
+    let day = Duration::from_secs(24 * 3600);
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("mv_apitest_") || name.starts_with(&mine) {
+            continue;
+        }
+        let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|d| d > day));
+        if old {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
 fn startup_count(sandbox: &Path) -> usize {
     std::fs::read_to_string(sandbox.join("data").join("server_log.txt")).map_or(0, |t| t.matches(" 起動 ==========").count())
 }
@@ -222,10 +240,49 @@ pub struct Server {
     cleanup: bool,
 }
 
+/// 起動のしかた(`Server::start_with`)。既定は `Server::start` と同じ。
+#[derive(Default)]
+pub struct Launch {
+    /// 保存フォルダを設定済みにする(取り込みはしない)
+    pub with_root: bool,
+    /// 設定ファイルを `config-dev.json` という名前にする(`is_dev` の経路。サンドボックス内なので本番には触れない)
+    pub dev_config: bool,
+    /// 設定ファイルの項目の上書き
+    pub cfg: Vec<(&'static str, Value)>,
+    /// サーバに渡す環境変数。値の `{sandbox}` はサンドボックスの絶対パスに置き換える
+    pub env: Vec<(&'static str, String)>,
+    /// ポートを設定ファイルではなく環境変数 `MSGVIEWER_PORT` で渡す(設定ファイルの port は使われない値にする)
+    pub port_from_env: bool,
+}
+
 impl Server {
     /// 素のサーバ(root 未設定・取り込みなし)。
     pub fn start() -> Server {
         Self::launch(Self::new_sandbox(), false)
+    }
+
+    /// 起動のしかたを指定して起動する(環境変数・config-dev.json など)。
+    pub fn start_with(opts: Launch) -> Server {
+        Self::launch_with_retry(Self::new_sandbox(), &opts, 3)
+    }
+
+    /// サンプルの保存フォルダだけを作ったサンドボックス(サーバは起動しない)。CLI だけのテスト用。
+    pub fn sandbox_only() -> PathBuf {
+        let dir = Self::new_sandbox();
+        let root = dir.join("messages");
+        let cfg = json!({
+            "root": root.to_string_lossy(),
+            "data_dir": "./data",
+            "thumbs_dir": "./data/thumbs",
+            "db_path": "./data/index.db",
+            "port": free_port(),
+            "thumb_size": 240,
+            "thumb_quality": 80,
+            "incremental_months": 2,
+            "auto_index_on_startup": false,
+        });
+        std::fs::write(Self::config_path(&dir), serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+        dir
     }
 
     /// サンプルを全期間取り込んだサーバ。
@@ -236,6 +293,8 @@ impl Server {
     }
 
     fn new_sandbox() -> PathBuf {
+        static SWEEP: std::sync::Once = std::sync::Once::new();
+        SWEEP.call_once(sweep_stale_sandboxes);
         let n = SANDBOX_SEQ.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!("mv_apitest_{}_{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -245,12 +304,15 @@ impl Server {
         dir
     }
 
-    fn config_path(sandbox: &Path) -> PathBuf {
-        sandbox.join("config.json")
+    /// サンドボックスの設定ファイル。`Launch::dev_config` で起動したサンドボックスは config-dev.json。
+    pub fn config_path(sandbox: &Path) -> PathBuf {
+        let dev = sandbox.join("config-dev.json");
+        if dev.exists() { dev } else { sandbox.join("config.json") }
     }
 
     /// サンドボックスの設定ファイルで `message-viewer` を実行するコマンド(引数は呼び出し側で足す)。
-    fn command(sandbox: &Path) -> Command {
+    /// 利用者環境の `MSGVIEWER_*` と PATH は引き継がない。
+    pub fn command(sandbox: &Path) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_message-viewer"));
         cmd.arg("--config")
             .arg(Self::config_path(sandbox))
@@ -283,19 +345,22 @@ impl Server {
 
     /// 設定ファイルを書いて起動する。`with_root` なら保存フォルダを設定済みにする(取り込みはしない)。
     fn launch(sandbox: PathBuf, with_root: bool) -> Server {
-        Self::launch_with_retry(sandbox, with_root, 3)
+        Self::launch_with_retry(sandbox, &Launch { with_root, ..Launch::default() }, 3)
     }
 
     /// サーバが bind する前にポートを取られた場合は、別のポートで起動し直す(`retries` 回まで)。
     /// 取るのはテスト外のプロセスのほか、このテスト自身がサーバへ接続するときの送信元ポートもあり得る
     /// (どちらも同じエフェメラルポートの範囲から割り当てられるため、`USED_PORTS` では防げない)。
-    fn launch_with_retry(sandbox: PathBuf, with_root: bool, retries: u32) -> Server {
+    fn launch_with_retry(sandbox: PathBuf, opts: &Launch, retries: u32) -> Server {
         let port = free_port();
         let root = sandbox.join("messages");
+        if opts.dev_config && !sandbox.join("config-dev.json").exists() {
+            std::fs::write(sandbox.join("config-dev.json"), "{}").unwrap(); // 中身は下で既定値を書く
+        }
         let cfg_path = Self::config_path(&sandbox);
         let mut cfg = match std::fs::read_to_string(&cfg_path) {
-            Ok(t) => serde_json::from_str::<Value>(&t).unwrap(),
-            Err(_) => json!({
+            Ok(t) if t.trim() != "{}" => serde_json::from_str::<Value>(&t).unwrap(),
+            _ => json!({
                 "root": "",
                 "data_dir": "./data",
                 "thumbs_dir": "./data/thumbs",
@@ -307,15 +372,26 @@ impl Server {
                 "auto_index_on_startup": false,
             }),
         };
-        cfg["port"] = json!(port);
-        if with_root {
+        // 環境変数で渡すときは、設定ファイルの port を使われると困る値(起動中のサーバのいないポート1)にしておく
+        cfg["port"] = json!(if opts.port_from_env { 1 } else { port });
+        if opts.with_root {
             cfg["root"] = json!(root.to_string_lossy());
         }
+        for (k, v) in &opts.cfg {
+            cfg[*k] = v.clone();
+        }
         std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
-        assert!(!sandbox.join("config-dev.json").exists());
+        // サンドボックスの外の設定ファイルを使っていないこと
+        assert!(cfg_path.starts_with(&sandbox));
 
         let log = std::fs::File::create(sandbox.join("server.log")).unwrap();
         let mut cmd = Self::command(&sandbox);
+        for (k, v) in &opts.env {
+            cmd.env(k, v.replace("{sandbox}", &sandbox.to_string_lossy()));
+        }
+        if opts.port_from_env {
+            cmd.env("MSGVIEWER_PORT", port.to_string());
+        }
         cmd.stdout(log.try_clone().unwrap()).stderr(log);
         let starts_before = startup_count(&sandbox);
         let child = cmd.spawn().unwrap();
@@ -328,7 +404,7 @@ impl Server {
                     srv.cleanup = false;
                     let sandbox = srv.sandbox.clone();
                     drop(srv);
-                    return Self::launch_with_retry(sandbox, with_root, retries - 1);
+                    return Self::launch_with_retry(sandbox, opts, retries - 1);
                 }
                 panic!("server exited early ({st}):\n{}", srv.log());
             }

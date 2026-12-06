@@ -24,6 +24,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const CHUNK: usize = 2 * 1024 * 1024;
 /// 送信待ちに積むチャンク数の上限。1ストリームのメモリ上限は CHUNK*QUEUE(=4MB)。遅いクライアントでは読み込み側が待つ。
 const QUEUE: usize = 2;
+/// 同時に送信できるファイル本文の数。送信中はブロッキングスレッドを1本占有するので、遅いクライアントが
+/// 大量に繋いでもブロッキングプール(DB・ファイル操作と共用)を使い切らないよう、ここで頭打ちにする。
+/// 超えた分は非同期に順番を待つ(スレッドは使わない)。
+const MAX_STREAMS: usize = 64;
+static STREAMS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_STREAMS);
 
 // ------------------------------------------------------------------ パス解決
 
@@ -138,37 +143,50 @@ fn range_error(size: u64, detail: &str, with_content_range: bool) -> Response {
 
 /// ファイルの [start, start+len) を、専用のブロッキングスレッドで読みながら送るストリームにする。
 /// `tokio::fs::File` はチャンクごとにブロッキングプールとの往復が入り、大きな動画で遅くなるため使わない。
+/// スレッドを使うのは `STREAMS` の枠を取れてから。
 fn file_body(mut file: std::fs::File, start: u64, len: u64) -> Body {
     let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(QUEUE);
-    tokio::task::spawn_blocking(move || {
-        if start > 0
-            && let Err(e) = file.seek(SeekFrom::Start(start))
-        {
-            let _ = tx.blocking_send(Err(e));
-            return;
+    tokio::spawn(async move {
+        let Ok(permit) = STREAMS.acquire().await else { return }; // close しないので失敗しない
+        if tx.is_closed() {
+            return; // 待っている間にクライアントが切断した
         }
-        let mut remaining = len;
-        while remaining > 0 {
-            let n = remaining.min(CHUNK as u64) as usize;
-            let mut buf = vec![0u8; n];
-            match file.read(&mut buf) {
-                Ok(0) => break, // 送信中にファイルが縮んだ
-                Ok(k) => {
-                    buf.truncate(k);
-                    remaining -= k as u64;
-                    if tx.blocking_send(Ok(Bytes::from(buf))).is_err() {
-                        break; // クライアントが切断(シーク操作など)
-                    }
-                }
-                Err(e) => {
-                    let _ = tx.blocking_send(Err(e));
-                    break;
-                }
-            }
-        }
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit; // 送り終えるまで枠を持つ
+            send_file(&mut file, start, len, &tx);
+        });
     });
     let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) });
     Body::from_stream(stream)
+}
+
+/// `file_body` の送信側(ブロッキングスレッドで動く)。
+fn send_file(file: &mut std::fs::File, start: u64, len: u64, tx: &tokio::sync::mpsc::Sender<std::io::Result<Bytes>>) {
+    if start > 0
+        && let Err(e) = file.seek(SeekFrom::Start(start))
+    {
+        let _ = tx.blocking_send(Err(e));
+        return;
+    }
+    let mut remaining = len;
+    while remaining > 0 {
+        let n = remaining.min(CHUNK as u64) as usize;
+        let mut buf = vec![0u8; n];
+        match file.read(&mut buf) {
+            Ok(0) => break, // 送信中にファイルが縮んだ
+            Ok(k) => {
+                buf.truncate(k);
+                remaining -= k as u64;
+                if tx.blocking_send(Ok(Bytes::from(buf))).is_err() {
+                    break; // クライアントが切断(シーク操作など)
+                }
+            }
+            Err(e) => {
+                let _ = tx.blocking_send(Err(e));
+                break;
+            }
+        }
+    }
 }
 
 /// ブラウザのキャッシュの扱い。

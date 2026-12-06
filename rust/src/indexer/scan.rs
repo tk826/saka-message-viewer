@@ -166,12 +166,16 @@ fn iter_member_dirs(root: &Path, known: &HashSet<String>) -> Vec<(PathBuf, Strin
     out
 }
 
-/// 直近 n ヶ月の YYYYMM(ローカル時刻基準)。
+/// `recent_yearmonths` で数える月数の上限(100年)。設定ミスで巨大な値が入っても取り込みが止まらないように。
+const RECENT_MONTHS_MAX: u32 = 1200;
+
+/// 直近 n ヶ月の YYYYMM(ローカル時刻基準)。n は `RECENT_MONTHS_MAX` で頭打ちにする。
 pub fn recent_yearmonths(n: u32) -> HashSet<String> {
     use chrono::Datelike;
     let now = chrono::Local::now();
     let (mut y, mut m) = (now.year(), now.month());
-    let mut out = HashSet::new();
+    let n = n.min(RECENT_MONTHS_MAX);
+    let mut out = HashSet::with_capacity(n as usize);
     for _ in 0..n {
         out.insert(format!("{y:04}{m:02}"));
         m -= 1;
@@ -357,6 +361,13 @@ pub fn discover_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_months_are_capped() {
+        assert_eq!(recent_yearmonths(0).len(), 0);
+        assert_eq!(recent_yearmonths(3).len(), 3);
+        assert_eq!(recent_yearmonths(u32::MAX).len(), RECENT_MONTHS_MAX as usize);
+    }
 
     #[test]
     fn filename_rule() {

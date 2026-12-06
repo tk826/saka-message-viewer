@@ -173,21 +173,27 @@ export function setDevMode(v) { _isDevMode = !!v; }
 // 固まって見える)ため、ここで打ち切ってユーザーに状況を伝えられるようにする。
 const FETCH_TIMEOUT_MS = 35000;
 
+// 削除・初期化・設定保存など、サーバ側で時間がかかりうる変更系の要求のタイムアウト。
+// 読み取りより長く待つ(打ち切ってもサーバ側の処理は続くため、早すぎると成功したのに失敗と表示してしまう)。
+export const MUTATION_TIMEOUT_MS = 180000;
+
+// タイムアウト付きの fetch。応答(Response)をそのまま返すので、状態コードごとの扱いは呼び出し側で行う。
+// opts.timeoutMs で打ち切りまでの時間を変えられる(既定 FETCH_TIMEOUT_MS)。
 // opts.signal を渡すと、呼び出し側からも中断できる(メンバー切り替えなどで古い要求を捨てるため)。
 // 呼び出し側が中断したときは name === "AbortError" のエラーを投げる(isAbortError で判定して無視する)。
-export async function fetchJson(url, opts) {
+export async function fetchWithTimeout(url, opts) {
+  const { timeoutMs = FETCH_TIMEOUT_MS, ...fetchOpts } = opts || {};
   const controller = new AbortController();
-  const outer = opts && opts.signal;
+  const outer = fetchOpts.signal;
   let timedOut = false;
-  const timeoutId = setTimeout(() => { timedOut = true; controller.abort(); }, FETCH_TIMEOUT_MS);
+  const timeoutId = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
   const onOuterAbort = () => controller.abort();
   if (outer) {
     if (outer.aborted) controller.abort();
     else outer.addEventListener("abort", onOuterAbort, { once: true });
   }
-  let res;
   try {
-    res = await fetch(url, { ...opts, signal: controller.signal });
+    return await fetch(url, { ...fetchOpts, signal: controller.signal });
   } catch (e) {
     if (e.name === "AbortError" && timedOut) {
       throw new Error("サーバの応答がありません(タイムアウト)。取り込み処理が重い可能性があります。");
@@ -197,6 +203,11 @@ export async function fetchJson(url, opts) {
     clearTimeout(timeoutId);
     if (outer) outer.removeEventListener("abort", onOuterAbort);
   }
+}
+
+// JSON を返す API 用。2xx 以外は detail を添えたエラーにする。
+export async function fetchJson(url, opts) {
+  const res = await fetchWithTimeout(url, opts);
   if (!res.ok) {
     let detail = "";
     try {

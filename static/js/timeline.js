@@ -2,7 +2,7 @@
 /* ==========================================================================
    タイムライン (仮想スクロール)
    ========================================================================== */
-import { qs, ce, escapeHtml, fetchJson, isAbortError, dateKey, formatDateSep, isDevMode, highlightTerms as applyHighlight } from "./utils.js";
+import { qs, ce, escapeHtml, fetchJson, toast, isAbortError, dateKey, formatDateSep, isDevMode, highlightTerms as applyHighlight } from "./utils.js";
 import { applyNicknamePlaceholder } from "./display-prefs.js";
 
 export const Timeline = {
@@ -148,6 +148,14 @@ export const Timeline = {
     qs("#stickyDateSep").classList.add("hidden");
   },
 
+  // 未選択状態に戻す。reset を通して世代を進め、読み込み中の要求も中断するので、
+  // 途中だった応答が後から届いても描画されない
+  clear() {
+    this.reset(null);
+    this.el.classList.add("hidden");
+    qs("#emptyState").classList.remove("hidden");
+  },
+
   // 末尾表示中に遅延読み込み画像が展開されても最下部に追従させる
   stickToBottomIfNeeded() {
     if (!this._stickToBottom) return;
@@ -188,14 +196,21 @@ export const Timeline = {
       this.appendBatch(msgs, "bottom", buildDateSep, buildMessageRow);
 
       if (jumpTs != null) {
-        // ジャンプ指定がある場合、以降のメッセージも少し読み込んでおく
-        const newer = await fetchJson(`/api/messages?member=${encodeURIComponent(member)}&after=${msgs[msgs.length - 1].ts}&after_id=${msgs[msgs.length - 1].msg_id}&limit=${this.PAGE_SIZE}`, { signal });
-        if (gen !== this._gen) return;
-        if (newer.messages && newer.messages.length > 0) {
-          this.appendBatch(newer.messages, "bottom", buildDateSep, buildMessageRow);
-          if (newer.messages.length < this.PAGE_SIZE) this.hasMoreNewer = false;
-        } else {
-          this.hasMoreNewer = false;
+        // ジャンプ指定がある場合、以降のメッセージも少し読み込んでおく。
+        // 失敗しても描画済みのジャンプ先は消さない(下へスクロールすれば続きの読み込みで取り直せる)
+        try {
+          const newer = await fetchJson(`/api/messages?member=${encodeURIComponent(member)}&after=${msgs[msgs.length - 1].ts}&after_id=${msgs[msgs.length - 1].msg_id}&limit=${this.PAGE_SIZE}`, { signal });
+          if (gen !== this._gen) return;
+          if (newer.messages && newer.messages.length > 0) {
+            this.appendBatch(newer.messages, "bottom", buildDateSep, buildMessageRow);
+            if (newer.messages.length < this.PAGE_SIZE) this.hasMoreNewer = false;
+          } else {
+            this.hasMoreNewer = false;
+          }
+        } catch (e) {
+          if (gen !== this._gen || isAbortError(e)) return;
+          console.error(e);
+          toast("新しい方のメッセージを読み込めませんでした: " + e.message, true);
         }
         // ジャンプ先の行までスクロール。msg_idが分かっていればそれで一意に
         // 特定する(before=jumpTs+1で取得したバッチの末尾がjumpTsのメッセージ

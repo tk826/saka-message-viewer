@@ -64,6 +64,13 @@ pub async fn messages(State(st): State<AppState>, RawQuery(q): RawQuery) -> ApiR
     if before.is_some() && after.is_some() {
         return Err(ApiError::bad_request("before と after は同時指定不可"));
     }
+    // 単独の before_id/after_id は効かないので、黙って無視せず誤りとして返す
+    if before_id.is_some() && before.is_none() {
+        return Err(ApiError::bad_request("before_id は before と一緒に指定してください"));
+    }
+    if after_id.is_some() && after.is_none() {
+        return Err(ApiError::bad_request("after_id は after と一緒に指定してください"));
+    }
 
     let m = member.clone();
     let rows = st

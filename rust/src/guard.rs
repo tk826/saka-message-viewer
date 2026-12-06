@@ -3,6 +3,8 @@
 //! - DNSリバインディング: Host が localhost 系以外なら拒否。
 //! - CSRF: Sec-Fetch-Site が cross-site/same-site のものは、トップレベルのGET遷移以外を拒否。
 //!   古いブラウザ向けに、変更系メソッドは Origin が `http://{Host}` と一致しなければ拒否。
+//!   既知の限界: どちらのヘッダも無い要求は通す(CLI・curl・テストのため)。両方を送らない古いブラウザ経由の
+//!   他サイト発の変更系要求は防げないが、現行ブラウザは送るので実害は小さい(docs/api-spec.md に記載)。
 //! - クリックジャッキング: すべての応答に `X-Frame-Options: DENY` と `frame-ancestors 'none'` を付ける。
 
 use crate::state::AppState;

@@ -4,9 +4,12 @@
    ========================================================================== */
 import { ce, fetchJson, toast, makeKeyboardClickable } from "./utils.js";
 
-// コメントを保存したときに document へ送るイベント。同じメッセージの別のエディタ
+// コメントを保存したときに、画面上の各エディタへ送るイベント。同じメッセージの別のエディタ
 // (タイムラインとお気に入りパネル)の表示を合わせるために使う。
+// document ではなくエディタ要素自身で受けるので、画面から外れたエディタは登録ごと GC される
+// (document に登録すると、行が間引かれても解除されずに溜まり続ける)。
 const UPDATED_EVENT = "msgviewer:comment-updated";
+const EDITOR_CLASS = "comment-editor";
 
 export const Comments = {
   // comment: 空文字/nullでコメントを消去。成功時は正規化後のcomment(nullまたは文字列)を返す。
@@ -25,23 +28,17 @@ export const Comments = {
 // クリックしても親要素側のジャンプ動作等を誘発しないよう、この要素内の
 // クリックは常に stopPropagation する。
 export function buildCommentEditor(msg, extraClass) {
-  const wrap = ce("div", extraClass ? `comment-editor ${extraClass}` : "comment-editor");
+  const wrap = ce("div", extraClass ? `${EDITOR_CLASS} ${extraClass}` : EDITOR_CLASS);
   wrap.addEventListener("click", (e) => e.stopPropagation());
 
   // 別のエディタで同じメッセージのコメントが保存されたら、こちらの表示も合わせる
   // (合わせないと、こちらで編集を開いたときに古いコメントが初期値になり、保存すると上書きしてしまう)。
-  // 画面から外れたエディタは、次の通知で自分の登録を外す
-  const onUpdated = (e) => {
-    if (!wrap.isConnected) {
-      document.removeEventListener(UPDATED_EVENT, onUpdated);
-      return;
-    }
+  wrap.addEventListener(UPDATED_EVENT, (e) => {
     const d = e.detail;
     if (d.source === wrap || d.member !== msg.member || Number(d.msgId) !== Number(msg.msg_id)) return;
     msg.comment = d.comment;
     if (!wrap.querySelector("textarea")) renderView(); // 編集中なら入力を消さない
-  };
-  document.addEventListener(UPDATED_EVENT, onUpdated);
+  });
 
   const renderView = () => {
     wrap.innerHTML = "";
@@ -88,9 +85,11 @@ export function buildCommentEditor(msg, extraClass) {
         const saved = await Comments.update(msg.member, msg.msg_id, textarea.value);
         msg.comment = saved;
         renderView();
-        document.dispatchEvent(new CustomEvent(UPDATED_EVENT, {
-          detail: { source: wrap, member: msg.member, msgId: msg.msg_id, comment: saved },
-        }));
+        const detail = { source: wrap, member: msg.member, msgId: msg.msg_id, comment: saved };
+        // 今画面にあるエディタだけに知らせる(bubbles なしなので親の click 等の処理には届かない)
+        for (const ed of document.querySelectorAll(`.${EDITOR_CLASS}`)) {
+          if (ed !== wrap) ed.dispatchEvent(new CustomEvent(UPDATED_EVENT, { detail }));
+        }
       } catch (e) {
         console.error(e);
         toast("コメントの保存に失敗しました: " + e.message, true);

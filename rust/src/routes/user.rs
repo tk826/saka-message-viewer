@@ -13,10 +13,13 @@ use axum::extract::{RawQuery, State};
 use axum::Json;
 use rusqlite::ToSql;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// コメントの長さ上限(文字数=コードポイント数)。
 const COMMENT_MAX_LENGTH: usize = 1000;
+
+/// 並び順として一度に受け付けるメンバー数の上限(巨大な配列でワーカーを占有させないため)。
+const MEMBER_ORDER_MAX: usize = 1000;
 
 fn now_secs() -> i64 {
     std::time::SystemTime::now()
@@ -88,6 +91,7 @@ async fn ensure_message_exists(st: &AppState, member: &str, msg_id: i64) -> ApiR
 pub async fn add_favorite(State(st): State<AppState>, body: Bytes) -> ApiResult<Json<Value>> {
     let payload = json_object(&body)?;
     let (member, msg_id) = member_and_msg_id(&payload)?;
+    let _links = st.msg_links.read().await; // 確認から書き込みまでメンバー削除を割り込ませない
     ensure_message_exists(&st, &member, msg_id).await?;
     let now = now_secs();
     st.user_db
@@ -225,6 +229,7 @@ pub async fn update_comment(State(st): State<AppState>, body: Bytes) -> ApiResul
     {
         return Err(ApiError::bad_request(format!("コメントは{COMMENT_MAX_LENGTH}文字以内で入力してください")));
     }
+    let _links = st.msg_links.read().await; // 確認から書き込みまでメンバー削除を割り込ませない
     ensure_message_exists(&st, &member, msg_id).await?;
 
     let stored = comment.clone();
@@ -299,19 +304,23 @@ pub async fn update_member_order(State(st): State<AppState>, body: Bytes) -> Api
     let Some(Value::Array(members)) = payload.get("members") else {
         return Err(ApiError::bad_request("members は配列である必要があります"));
     };
-    let mut names: Vec<String> = Vec::new();
+    if members.len() > MEMBER_ORDER_MAX {
+        return Err(ApiError::bad_request(format!("members は{MEMBER_ORDER_MAX}件以下で指定してください")));
+    }
+    let mut names: Vec<String> = Vec::with_capacity(members.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(members.len());
     for m in members {
         // メンバー名はフォルダ名そのものなので、前後の空白は削らない
-        let Some(name) = m.as_str().map(str::to_string) else {
+        let Some(name) = m.as_str() else {
             return Err(ApiError::bad_request("members はメンバー名(文字列)の配列で指定してください"));
         };
         if name.trim().is_empty() {
             return Err(ApiError::bad_request("空のメンバー名は指定できません"));
         }
-        if names.contains(&name) {
+        if !seen.insert(name) {
             return Err(ApiError::bad_request(format!("メンバー名が重複しています: {name}")));
         }
-        names.push(name);
+        names.push(name.to_string());
     }
     let count = names.len();
     let now = now_secs();

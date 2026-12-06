@@ -36,7 +36,7 @@ pub async fn set_settings(State(st): State<AppState>, body: Bytes) -> ApiResult<
     let new_root = match payload.get("root") {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(s)) => s.clone(),
-        Some(other) => other.to_string(),
+        Some(_) => return Err(ApiError::bad_request("root は文字列で指定してください")),
     }
     .trim()
     .to_string();

@@ -57,6 +57,7 @@ pub async fn delete_member(State(st): State<AppState>, AxPath(member): AxPath<St
         return Err(ApiError::bad_request("member は必須です"));
     }
     let _guard = exclusive(&st)?;
+    let _links = st.msg_links.write().await; // 書きかけのお気に入り・コメントを待ち、新しいものは削除後まで待たせる
 
     let m = member.clone();
     st.user_db
@@ -233,6 +234,7 @@ fn create_fresh(cfg: &Config) -> std::io::Result<()> {
 /// 2. 一時的な名前のものを消す。消し損ねても初期化は済んでいて、残りは次の初期化・起動時に消す。
 pub async fn reset(State(st): State<AppState>) -> ApiResult<Json<Value>> {
     let _guard = exclusive(&st)?;
+    let _links = st.msg_links.write().await; // メンバー削除と同じ理由
     let cfg = st.cfg.read().unwrap().clone();
 
     let st2 = st.clone();

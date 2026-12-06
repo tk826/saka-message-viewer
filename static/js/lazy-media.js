@@ -16,6 +16,18 @@ export const LazyMedia = {
         }
       }
     }, { root: qs("#timeline"), rootMargin: "300px 0px" });
+
+    // 読み込む前にタイムラインから外れた要素(間引き・メンバー切り替え)の監視をやめる。
+    // IntersectionObserver は監視中の要素を強く参照するので、外さないと画面から消えた画像・動画が GC されない
+    new MutationObserver((records) => {
+      for (const r of records) {
+        for (const node of r.removedNodes) {
+          if (node.nodeType !== Node.ELEMENT_NODE) continue;
+          if (node.hasAttribute("data-src")) this.observer.unobserve(node);
+          for (const el of node.querySelectorAll("[data-src]")) this.observer.unobserve(el);
+        }
+      }
+    }).observe(qs("#timeline"), { childList: true });
   },
   observe(el) {
     this.observer.observe(el);

@@ -54,6 +54,10 @@ pub struct AppState {
     pub user_db: Arc<UserDb>,
     pub static_dir: PathBuf,
     pub reindex: Arc<ReindexCtl>,
+    /// メッセージに紐づく user.db の行(お気に入り・コメント)の書き込みと、メッセージを消す操作(メンバー削除・初期化)の排他。
+    /// 書き込みは「メッセージがあるか確かめて → user.db に書く」の間 read を持ち、削除側は write を持つ
+    /// (持たないと、確認の後に削除が割り込んで、消えたメッセージへのお気に入り・コメントが孤児として残る)。
+    pub msg_links: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl AppState {

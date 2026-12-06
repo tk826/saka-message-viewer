@@ -210,6 +210,11 @@ fn member_order() {
     assert_eq!(set(json!({})).status, 400);
     assert_eq!(set(json!({ "members": [] })).json(), json!({ "status": "ok", "count": 0 }));
     assert_eq!(get(), json!({ "members": [] }));
+    // 件数の上限(1000件)。ちょうど上限は受け付け、超えたら400で何も変えない
+    let names = |n: usize| (0..n).map(|i| format!("m{i}")).collect::<Vec<_>>();
+    assert_eq!(set(json!({ "members": names(1000) })).json(), json!({ "status": "ok", "count": 1000 }));
+    assert_eq!(set(json!({ "members": names(1001) })).status, 400);
+    assert_eq!(get()["members"].as_array().unwrap().len(), 1000);
 }
 
 /// ボディの値は型どおりに受け取る(member は文字列、msg_id は整数、hidden は真偽値、comment は文字列か null)。

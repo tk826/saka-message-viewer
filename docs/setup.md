@@ -68,7 +68,7 @@ cd \message-viewer
 
 ### 別のPCで使う（ビルド環境なし）
 
-`message-viewer.exe` は Visual C++ ランタイムを組み込んでビルドしている（`.cargo/config.toml`）ため、ランタイムの導入は不要。次のものを同じフォルダに置けば動く。
+`message-viewer.exe` は Visual C++ ランタイムを組み込んでビルドしている（プロジェクト直下の [.cargo/config.toml](../.cargo/config.toml)。`rust\` ではなく直下に置くのは、`build_rust.bat` が直下から `--manifest-path` でビルドするため）ため、ランタイムの導入は不要。次のものを同じフォルダに置けば動く。
 
 ```
 message-viewer.exe

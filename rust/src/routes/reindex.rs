@@ -1,6 +1,6 @@
 //! 取り込みの開始(POST /api/reindex)と状態(GET /api/reindex/status)、バックグラウンド実行。
 
-use crate::error::{ApiError, ApiResult};
+use crate::error::{blocking, ApiError, ApiResult};
 use crate::indexer::{self, IndexError, IndexOptions};
 use crate::indexlock::{peek_running_pid, pid_alive};
 use crate::params::Params;
@@ -120,16 +120,24 @@ pub async fn status(State(st): State<AppState>) -> Json<Value> {
         return Json(state);
     }
 
-    let path = st.cfg.read().unwrap().progress_json_path();
-    let pf: Value = match std::fs::read_to_string(&path) {
+    // progress.json の読み込みと PID の生存確認はブロッキング処理なので専用スレッドで行う
+    // (ディスクやネットワークドライブが遅いときに非同期ワーカーを塞がない)
+    let path = st.cfg.read().unwrap_or_else(std::sync::PoisonError::into_inner).progress_json_path();
+    let fallback = state.clone();
+    Json(blocking(move || status_from_file(&path, state)).await.unwrap_or(fallback))
+}
+
+/// progress.json から状態を組み立てる。読めなければ `state`(メモリ上の状態)をそのまま返す。
+fn status_from_file(path: &std::path::Path, state: Value) -> Value {
+    let pf: Value = match std::fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
             Ok(v @ Value::Object(_)) => v,
             Ok(_) | Err(_) => {
                 logln!("[reindex/status] failed to read progress.json");
-                return Json(state);
+                return state;
             }
         },
-        Err(_) => return Json(state),
+        Err(_) => return state,
     };
 
     let pf_running = pf.get("running").and_then(Value::as_bool).unwrap_or(false);
@@ -138,7 +146,7 @@ pub async fn status(State(st): State<AppState>) -> Json<Value> {
 
     if let Some(pid) = pf_pid.filter(|&pid| pf_running && !pid_alive(pid)) {
         // 進捗ファイルは実行中のままなのに、書いたプロセスがいない = 中断された
-        return Json(json!({
+        return json!({
             "running": false,
             "started_at": get("started_at"),
             "finished_at": get("updated_at"),
@@ -152,18 +160,18 @@ pub async fn status(State(st): State<AppState>) -> Json<Value> {
             },
             "last_summary": state["last_summary"],
             "last_error": format!("index process (pid={pid}) is not running (interrupted)"),
-        }));
+        });
     }
 
     let mut progress = pf.clone();
     progress["source"] = json!("file");
     let phase = pf.get("phase").and_then(Value::as_str);
-    Json(json!({
+    json!({
         "running": pf_running,
         "started_at": get("started_at"),
         "finished_at": if pf_running { Value::Null } else { get("updated_at") },
         "progress": progress,
         "last_summary": if !pf_running && phase == Some("done") { get("summary") } else { state["last_summary"].clone() },
         "last_error": if !pf_running && phase == Some("error") { get("message") } else { state["last_error"].clone() },
-    }))
+    })
 }

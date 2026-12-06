@@ -10,7 +10,7 @@ use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OpenFlags, ToSql};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 pub const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS messages (
@@ -242,6 +242,9 @@ impl Db {
     }
 
     /// プールから接続を借りて `f` をブロッキングスレッドで実行する。
+    ///
+    /// ロックは poison していても中身をそのまま使う(どこかのハンドラが panic しただけで、以後の全 DB 要求が
+    /// 500 になり続けるのを避ける)。`f` の途中で panic した接続は戻さずに捨てられ、プールには残らない。
     pub async fn run<T, F>(self: &Arc<Self>, f: F) -> ApiResult<T>
     where
         T: Send + 'static,
@@ -249,13 +252,13 @@ impl Db {
     {
         let this = Arc::clone(self);
         let res = blocking(move || -> rusqlite::Result<T> {
-            let _gate = this.gate.read().unwrap();
-            let conn = match this.pool.lock().unwrap().pop() {
+            let _gate = this.gate.read().unwrap_or_else(PoisonError::into_inner);
+            let conn = match this.pool.lock().unwrap_or_else(PoisonError::into_inner).pop() {
                 Some(c) => c,
                 None => (this.open)(&this.path, false)?,
             };
             let out = f(&conn);
-            this.pool.lock().unwrap().push(conn);
+            this.pool.lock().unwrap_or_else(PoisonError::into_inner).push(conn);
             out
         })
         .await?;
@@ -265,8 +268,8 @@ impl Db {
     /// 使用中の接続が無くなるのを待ってから全接続を閉じ、その状態のまま `f` を実行する
     /// (`/api/reset` で DB ファイルを消して作り直すため。開いたままだと Windows では削除できない)。
     pub fn while_closed<T>(&self, f: impl FnOnce() -> T) -> T {
-        let _gate = self.gate.write().unwrap();
-        self.pool.lock().unwrap().clear();
+        let _gate = self.gate.write().unwrap_or_else(PoisonError::into_inner);
+        self.pool.lock().unwrap_or_else(PoisonError::into_inner).clear();
         f()
     }
 }
@@ -288,8 +291,10 @@ impl UserDb {
         F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
     {
         let this = Arc::clone(self);
+        // poison しても中身を使う(Db::run と同じ方針)。`f` の途中で panic しても、開いていた
+        // トランザクションは Transaction の Drop でロールバックされるので接続はそのまま使える。
         let res = blocking(move || -> rusqlite::Result<T> {
-            let mut guard = this.conn.lock().unwrap();
+            let mut guard = this.conn.lock().unwrap_or_else(PoisonError::into_inner);
             if guard.is_none() {
                 *guard = Some(open_user_db(&this.path)?);
             }
@@ -302,7 +307,7 @@ impl UserDb {
     /// 接続を閉じ、ロックを握ったまま `f` を実行する(`/api/reset` で user.db のファイルを消すため)。
     /// 次の `run` で開き直す。
     pub fn while_closed<T>(&self, f: impl FnOnce() -> T) -> T {
-        let mut guard = self.conn.lock().unwrap();
+        let mut guard = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         *guard = None;
         f()
     }

@@ -551,7 +551,7 @@ fn run_locked(
                     }
                     *s
                 };
-                console.lock().unwrap().maybe_report(d, n);
+                console.lock().unwrap_or_else(std::sync::PoisonError::into_inner).maybe_report(d, n);
                 if d % 200 == 0 || d == n {
                     report("thumbnailing", kw(&[("done", json!(d)), ("total", json!(n))]));
                 }
@@ -697,7 +697,9 @@ fn upsert_one(
 /// 入力順を保ったまま並列に map する。
 pub(crate) fn parallel_map<T: Sync, R: Send>(items: &[T], workers: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let slots: Vec<Mutex<Option<R>>> = items.iter().map(|_| Mutex::new(None)).collect();
-    parallel_for_indexed(items, workers, |i, item| *slots[i].lock().unwrap() = Some(f(item)));
+    parallel_for_indexed(items, workers, |i, item| {
+        *slots[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(f(item));
+    });
     slots.into_iter().map(|s| s.into_inner().unwrap().unwrap()).collect()
 }
 

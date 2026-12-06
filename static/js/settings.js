@@ -2,7 +2,7 @@
 /* ==========================================================================
    設定 (メッセージ保存フォルダの指定)
    ========================================================================== */
-import { qs, ce, fetchJson, toast, setDevMode, isImeComposing } from "./utils.js";
+import { qs, ce, fetchJson, fetchWithTimeout, MUTATION_TIMEOUT_MS, toast, setDevMode, isImeComposing } from "./utils.js";
 import { Sidebar } from "./sidebar.js";
 import { Reindex } from "./reindex.js";
 import { Timeline } from "./timeline.js";
@@ -166,7 +166,8 @@ export const Settings = {
     const btn = qs("#settingsSaveBtn");
     btn.disabled = true;
     try {
-      const res = await fetch("/api/settings", {
+      const res = await fetchWithTimeout("/api/settings", {
+        timeoutMs: MUTATION_TIMEOUT_MS,
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ root }),
@@ -218,7 +219,7 @@ export const Settings = {
     try {
       const params = new URLSearchParams({ mode: "full" });
       if (member) params.set("member", member);
-      const res = await fetch(`/api/reindex?${params}`, { method: "POST" });
+      const res = await fetchWithTimeout(`/api/reindex?${params}`, { method: "POST" });
       const data = await res.json().catch(() => ({}));
       if (res.status === 409) {
         throw new Error("すでに取り込みが実行中です");
@@ -257,7 +258,7 @@ export const Settings = {
     const btn = qs("#settingsDeleteMemberBtn");
     btn.disabled = true;
     try {
-      const res = await fetch(`/api/members/${encodeURIComponent(member)}`, { method: "DELETE" });
+      const res = await fetchWithTimeout(`/api/members/${encodeURIComponent(member)}`, { method: "DELETE", timeoutMs: MUTATION_TIMEOUT_MS });
       const data = await res.json().catch(() => ({}));
       if (res.status === 409) {
         throw new Error("取り込み中は削除できません。完了後にもう一度お試しください");
@@ -267,17 +268,14 @@ export const Settings = {
       toast(`${member} を削除しました`);
       this.close();
 
-      // 削除したメンバーを表示中だった場合はタイムラインを未選択状態に戻す
-      const wasSelected = Sidebar.selectedMember === member;
       await Sidebar.load();
       this.fillMemberOptions();
       this.fillDeleteMemberOptions();
-      if (wasSelected) {
+      // 削除したメンバーを表示中だった場合はタイムラインを未選択状態に戻す。
+      // 一覧の再読み込みを待つ間に別のメンバーが選ばれていたら、そちらの表示は消さない
+      if (Sidebar.selectedMember === member) {
         Sidebar.selectedMember = null;
-        Timeline.member = null;
-        Timeline.el.innerHTML = "";
-        Timeline.el.classList.add("hidden");
-        qs("#emptyState").classList.remove("hidden");
+        Timeline.clear();
       }
     } catch (e) {
       console.error(e);
@@ -300,7 +298,7 @@ export const Settings = {
     const btn = qs("#settingsResetBtn");
     btn.disabled = true;
     try {
-      const res = await fetch("/api/reset", { method: "POST" });
+      const res = await fetchWithTimeout("/api/reset", { method: "POST", timeoutMs: MUTATION_TIMEOUT_MS });
       const data = await res.json().catch(() => ({}));
       if (res.status === 409) {
         throw new Error("取り込み・削除の実行中は初期化できません。完了後にもう一度お試しください");

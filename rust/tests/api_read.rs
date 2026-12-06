@@ -86,6 +86,13 @@ fn messages_cursor_with_id_keeps_same_second() {
     assert_eq!(ids(&d["messages"]), [3, 4]);
     let r = srv.get_q("/api/messages", &[("member", "member_a"), ("before", "1"), ("before_id", "x")]);
     assert_eq!(r.status, 422);
+    // 片方だけの before_id / after_id は効かないので 400
+    let r = srv.get_q("/api/messages", &[("member", "member_a"), ("before_id", "4")]);
+    assert_eq!(r.json(), json!({ "detail": "before_id は before と一緒に指定してください" }));
+    let r = srv.get_q("/api/messages", &[("member", "member_a"), ("after", "1"), ("before_id", "4")]);
+    assert_eq!(r.status, 400);
+    let r = srv.get_q("/api/messages", &[("member", "member_a"), ("after_id", "4")]);
+    assert_eq!(r.json(), json!({ "detail": "after_id は after と一緒に指定してください" }));
 }
 
 #[test]

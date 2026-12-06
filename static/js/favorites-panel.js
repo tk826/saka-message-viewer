@@ -74,7 +74,7 @@ export const FavoritesPanel = {
     const body = qs("#favoritesBody");
     for (const f of data.favorites || []) body.appendChild(this.buildItem(f));
     this.oldestCreatedAt = data.next_before;
-    this.oldestRowid = data.next_before_rowid;
+    this.oldestRowid = data.next_before_rowid ?? null;
     this.hasMore = data.has_more === true && data.next_before != null;
   },
 
@@ -96,7 +96,9 @@ export const FavoritesPanel = {
     this.loading = true;
     let ok = false;
     try {
-      const data = await fetchJson(`/api/favorites?limit=${this.PAGE_SIZE}&before=${this.oldestCreatedAt}&before_rowid=${this.oldestRowid}&member=${encodeURIComponent(Sidebar.selectedMember)}`);
+      // before_rowid が無いときは送らない(送ると "undefined" などの文字列になり 422)
+      const rowid = this.oldestRowid != null ? `&before_rowid=${this.oldestRowid}` : "";
+      const data = await fetchJson(`/api/favorites?limit=${this.PAGE_SIZE}&before=${this.oldestCreatedAt}${rowid}&member=${encodeURIComponent(Sidebar.selectedMember)}`);
       if (gen !== this._gen) return;
       this.appendPage(data);
       ok = true;

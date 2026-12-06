@@ -2,7 +2,7 @@
 /* ==========================================================================
    再インデックス
    ========================================================================== */
-import { qs, fetchJson, toast } from "./utils.js";
+import { qs, fetchJson, fetchWithTimeout, toast } from "./utils.js";
 import { Sidebar } from "./sidebar.js";
 import { Timeline } from "./timeline.js";
 import { GalleryPanel } from "./gallery.js";
@@ -68,7 +68,7 @@ export const Reindex = {
     btn.disabled = true;
     this.showRunning({ phase: "scanning", message: "更新を開始しています..." });
     try {
-      const res = await fetch("/api/reindex", { method: "POST" });
+      const res = await fetchWithTimeout("/api/reindex", { method: "POST" });
       if (res.status === 409) {
         const data = await res.json().catch(() => ({}));
         if (data.status !== "already_running") {
@@ -219,6 +219,7 @@ export const Reindex = {
 
   // --- 表示 ---------------------------------------------------------------
   showRunning(p) {
+    this._cancelHide(); // 前回の終了表示のタイマーで、この取り込みのバーを隠さない
     const bar = qs("#reindexStatusBar");
     bar.classList.remove("hidden", "is-error", "is-interrupted");
 
@@ -276,10 +277,17 @@ export const Reindex = {
     const track = qs("#reindexProgressTrack");
     track.classList.remove("indeterminate");
     qs("#reindexProgressFill").style.width = "100%";
-    setTimeout(() => this.hideBar(), 8000);
+    this._cancelHide();
+    this._hideTimer = setTimeout(() => { this._hideTimer = null; this.hideBar(); }, 8000);
+  },
+
+  _cancelHide() {
+    if (this._hideTimer) clearTimeout(this._hideTimer);
+    this._hideTimer = null;
   },
 
   hideBar() {
+    this._cancelHide();
     const bar = qs("#reindexStatusBar");
     bar.classList.add("hidden");
     bar.classList.remove("is-error", "is-interrupted");

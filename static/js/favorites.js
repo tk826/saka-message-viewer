@@ -23,6 +23,8 @@ export const Favorites = {
     } catch (e) {
       if (seq !== this._seq) return;
       console.error(e);
+      // 取得済み扱いのままだと、同じメンバーでは再取得されず★が全部外れて見え続ける
+      this._loadedMember = null;
     }
   },
 

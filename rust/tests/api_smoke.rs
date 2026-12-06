@@ -4,6 +4,7 @@ mod common;
 
 use common::*;
 use serde_json::json;
+use std::path::Path;
 
 #[test]
 fn index_html() {
@@ -33,12 +34,8 @@ fn server_log_file() {
 #[test]
 fn second_instance_reports_port_in_use() {
     let srv = Server::start();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_message-viewer"))
-        .arg("--config")
-        .arg(srv.sandbox.join("config.json"))
-        .stdin(std::process::Stdio::null())
-        .output()
-        .unwrap();
+    // 他のテストと同じく、開発機の MSGVIEWER_PORT などを引き継がない
+    let out = Server::command(&srv.sandbox).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains(&format!("ポート {} は既に使用されています", srv.port)), "{stderr}");
@@ -58,6 +55,53 @@ fn settings_unconfigured() {
     assert_eq!(keys(&d), key_set(&["root", "configured", "is_dev", "ffmpeg_available", "ffmpeg_path", "root_env_override"]));
     assert_eq!(d["root_env_override"], json!(false));
     assert_eq!(d["is_dev"], json!(false));
+}
+
+/// 設定ファイル名が config-dev.json なら is_dev(1秒以上かかった要求をログに出す)。
+#[test]
+fn dev_config_sets_is_dev() {
+    let srv = Server::start_with(Launch { dev_config: true, ..Launch::default() });
+    let d = srv.get_json("/api/settings", &[]);
+    assert_eq!(d["is_dev"], json!(true));
+    // 設定の保存も config-dev.json に書き戻す(config.json は作らない)
+    let root = srv.root.to_string_lossy().into_owned();
+    assert_eq!(srv.post("/api/settings", &json!({ "root": root })).status, 200);
+    assert_eq!(srv.config_json()["root"], json!(root));
+    assert!(!srv.sandbox.join("config.json").exists());
+}
+
+/// MSGVIEWER_ROOT / DATA_DIR / DB_PATH / PORT は設定ファイルの値より優先する。root を環境変数で決めたときは
+/// root_env_override が true になる。
+#[test]
+fn env_vars_override_config() {
+    let srv = Server::start_with(Launch {
+        // 設定ファイルの方は、使われたら分かる(サンドボックス内の)別の場所にする。port も使われない値になる
+        cfg: vec![
+            ("root", json!("")),
+            ("data_dir", json!("./wrong_data")),
+            ("db_path", json!("./wrong_data/index.db")),
+            ("thumbs_dir", json!("./wrong_data/thumbs")),
+        ],
+        env: vec![
+            ("MSGVIEWER_ROOT", "{sandbox}/messages".into()),
+            ("MSGVIEWER_DATA_DIR", "{sandbox}/data".into()),
+            ("MSGVIEWER_DB_PATH", "{sandbox}/data/env_index.db".into()),
+            ("MSGVIEWER_THUMBS_DIR", "{sandbox}/data/thumbs".into()),
+        ],
+        port_from_env: true, // 起動して応答した = MSGVIEWER_PORT のポートで待ち受けている
+        ..Launch::default()
+    });
+    let d = srv.get_json("/api/settings", &[]);
+    assert_eq!(d["configured"], json!(true));
+    assert_eq!(d["root_env_override"], json!(true));
+    assert_eq!(Path::new(d["root"].as_str().unwrap()), srv.root);
+    assert!(srv.data_dir().join("env_index.db").exists());
+    assert!(!srv.sandbox.join("wrong_data").exists());
+    // 環境変数で決めた root は取り込みにも使われる
+    srv.reindex_full_ok();
+    assert_eq!(srv.get_json("/api/threads", &[]).as_array().unwrap().len(), 2);
+    // 設定ファイルには書き戻さない
+    assert_eq!(srv.config_json()["root"], json!(""));
 }
 
 #[test]

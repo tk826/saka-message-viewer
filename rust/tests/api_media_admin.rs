@@ -521,7 +521,11 @@ fn settings_refuses_while_other_indexer_runs() {
         let st = srv.get_json("/api/reindex/status", &[]);
         assert_eq!(st["last_error"], Value::Null); // バックグラウンドで already_running にもなっていない
     }
-    // 取り込みが終われば設定できる
+    // 取り込みが終われば設定できる。root が文字列でなければ型の誤りとして400
+    for bad in [json!(123), json!(true), json!(["C:\\x"]), json!({})] {
+        let r = srv.post("/api/settings", &json!({ "root": bad }));
+        assert_eq!(r.json(), json!({ "detail": "root は文字列で指定してください" }), "{bad}");
+    }
     let root = srv.root.to_string_lossy().into_owned();
     let r = srv.post("/api/settings", &json!({ "root": root }));
     assert_eq!(r.status, 200);
@@ -530,6 +534,88 @@ fn settings_refuses_while_other_indexer_runs() {
 }
 
 // --------------------------------------------------------------- CLI
+fn summary_count(out: &str, label: &str) -> i64 {
+    let line = out.lines().find(|l| l.starts_with(label)).unwrap_or_else(|| panic!("{label} がない:\n{out}"));
+    line[label.len()..].trim().parse().unwrap()
+}
+
+/// `index` の正常系。`--no-thumbs` ならサムネを作らず、`--full --only-member` はそのメンバーだけを全期間走査する。
+/// サーバを起動すれば、取り込んだ内容がそのまま見える。
+#[test]
+fn cli_index_runs() {
+    let sandbox = Server::sandbox_only();
+    let (code, out) = run_cli(&sandbox, &["index", "--full", "--no-thumbs"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(summary_count(&out, "新規:") > 0, "{out}");
+    assert_eq!(summary_count(&out, "サムネ生成:"), 0, "{out}");
+
+    // 2回目(変更なし)は新規なし。member_a だけを走査し、サムネはここで作る
+    let (code, out) = run_cli(&sandbox, &["index", "--full", "--only-member", "member_a"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(summary_count(&out, "新規:"), 0, "{out}");
+    assert!(summary_count(&out, "サムネ生成:") > 0, "{out}");
+
+    // 既定(差分)。取り込み済みで変更が無いので何も増えない
+    let (code, out) = run_cli(&sandbox, &["index", "--no-thumbs"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(summary_count(&out, "新規:"), 0, "{out}");
+
+    let srv = Server::restart(sandbox);
+    assert_eq!(srv.get_json("/api/threads", &[]).as_array().unwrap().len(), 2);
+    assert_eq!(srv.get(&thumb_url("member_a", 6)).status, 200);
+}
+
+/// 別の取り込みが `.index.lock` を握っている間は、何もせず終了コード2。
+#[test]
+fn cli_index_exits_2_while_locked() {
+    let sandbox = Server::sandbox_only();
+    let data = sandbox.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(data.join(".index.lock")).unwrap();
+    f.try_lock().unwrap();
+    std::fs::write(data.join(".index.pid"), format!("{}\n0\n", std::process::id())).unwrap();
+    let (code, out) = run_cli(&sandbox, &["index", "--no-thumbs"]);
+    assert_eq!(code, 2, "{out}");
+    assert!(out.contains("既に実行中"), "{out}");
+    drop(f);
+    let (code, out) = run_cli(&sandbox, &["index", "--no-thumbs"]);
+    assert_eq!(code, 0, "{out}");
+    let _ = std::fs::remove_dir_all(&sandbox);
+}
+
+/// `--incremental` と `--full` / `--rebuild` は矛盾するので、黙ってどちらかにせず終了コード1。
+#[test]
+fn cli_rejects_incremental_with_full() {
+    let sandbox = Server::sandbox_only();
+    for args in [["index", "--incremental", "--full"], ["index", "--incremental", "--rebuild"]] {
+        let (code, out) = run_cli(&sandbox, &args);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("--incremental"), "{out}");
+    }
+    assert!(!sandbox.join("data").join("index.db").exists()); // 取り込みを始めていない
+    let _ = std::fs::remove_dir_all(&sandbox);
+}
+
+/// `auto_index_on_startup: true` で root 設定済みなら、起動時に差分取り込みが自動で走る。
+#[test]
+fn auto_index_on_startup() {
+    let srv = Server::start_with(Launch {
+        with_root: true,
+        cfg: vec![("auto_index_on_startup", json!(true))],
+        ..Launch::default()
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let n = srv.get_json("/api/threads", &[]).as_array().unwrap().len();
+        if n == 2 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "自動取り込みが終わらない:\n{}", srv.log());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let st = srv.wait_reindex_idle();
+    assert_eq!(st["last_error"], Value::Null, "{st}");
+}
 /// `index --rebuild` は `--only-member` と併用できない(他のメンバーまで消えるため)。何も消さずに終了コード1。
 #[test]
 fn cli_rebuild_rejects_only_member() {

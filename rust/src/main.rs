@@ -56,7 +56,7 @@ enum Command {
         /// 全フォルダを走査する
         #[arg(long)]
         full: bool,
-        /// 直近Nヶ月のみ走査する(既定)
+        /// 直近Nヶ月のみ走査する(既定。--full / --rebuild とは併用不可)
         #[arg(long)]
         incremental: bool,
         /// DB を作り直して全走査する
@@ -143,7 +143,12 @@ fn main() {
     let cfg = config::load_config(cli.config.as_deref())
         .unwrap_or_else(|e| console::fatal_exit(&format!("設定ファイルを読み込めませんでした: {e}")));
     match cli.command {
-        Some(Command::Index { full, incremental: _, rebuild, only_member, no_thumbs }) => {
+        Some(Command::Index { full, incremental, rebuild, only_member, no_thumbs }) => {
+            // 矛盾する指定を黙ってどちらかに決めない(clap の conflicts_with だと終了コード2になり、「実行中」と区別できない)
+            if incremental && (full || rebuild) {
+                logln!("[index] --incremental は --full / --rebuild と同時に指定できません");
+                std::process::exit(1);
+            }
             if rebuild {
                 check_rebuild_allowed(&cfg, only_member.is_some());
             }
@@ -244,6 +249,7 @@ async fn serve(cfg: config::Config) {
         user_db,
         static_dir,
         reindex: Arc::new(state::ReindexCtl::default()),
+        msg_links: Arc::default(),
     };
     let app = build_router(st.clone());
     logln!("listening on http://127.0.0.1:{port}");
