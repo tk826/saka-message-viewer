@@ -10,7 +10,9 @@ config-dev.json
 
 # 個人用メモ
 GIT.md
-REVIEW.md
+
+# レビュー結果のメモ(ファイル名に review を含む md。大文字小文字を問わない)
+*[Rr][Ee][Vv][Ii][Ee][Ww]*.md
 
 # 動画サムネイル生成用の同梱ffmpeg(任意・サイズが大きいためコミットしない)
 # bin/ffmpeg(.exe) またはプロジェクト直下に置くと自動認識される(rust/src/indexer/thumbs.rs の find_ffmpeg 参照)

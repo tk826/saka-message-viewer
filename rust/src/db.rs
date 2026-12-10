@@ -177,7 +177,7 @@ pub fn open_thumbs_db(path: &Path, ensure_schema: bool) -> rusqlite::Result<Conn
 }
 
 /// 旧バージョンの user.db(favorites.note 列あり)から、note を message_comments へ移す。
-/// note 列自体は残す(以後どのコードも参照しない)。
+/// 移した note は NULL にして、二度目以降は何もしない。note 列自体は残す(以後どのコードも参照しない)。
 fn migrate_user_db(conn: &Connection) -> rusqlite::Result<()> {
     let has_note = {
         let mut stmt = conn.prepare("PRAGMA table_info(favorites)")?;
@@ -191,11 +191,16 @@ fn migrate_user_db(conn: &Connection) -> rusqlite::Result<()> {
         found
     };
     if has_note {
-        conn.execute_batch(
+        // 移した note は同じトランザクションで空にする。残しておくと開くたびに移し直され、
+        // 削除したコメントが再起動で復活する
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
             "INSERT OR IGNORE INTO message_comments (member, msg_id, comment, updated_at)
              SELECT member, msg_id, note, created_at FROM favorites
-             WHERE note IS NOT NULL AND note != ''",
+             WHERE note IS NOT NULL AND note != '';
+             UPDATE favorites SET note = NULL WHERE note IS NOT NULL;",
         )?;
+        tx.commit()?;
     }
     Ok(())
 }
@@ -351,4 +356,42 @@ pub async fn fetch_comments_map(
 pub fn clean_orphan_fts_rows(path: &Path) -> rusqlite::Result<usize> {
     let conn = open_index_db(path, false)?;
     conn.execute("DELETE FROM messages_fts WHERE rowid NOT IN (SELECT rowid FROM messages)", [])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 旧版の favorites.note は一度だけコメントに移す。移したコメントを消して開き直しても復活しない。
+    #[test]
+    fn legacy_note_is_migrated_once() {
+        let dir = std::env::temp_dir().join(format!("mv_db_note_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("user.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE favorites (member TEXT NOT NULL, msg_id INTEGER NOT NULL, created_at INTEGER NOT NULL,
+                   note TEXT, PRIMARY KEY (member, msg_id));
+                 INSERT INTO favorites VALUES ('a', 1, 100, '旧コメント'), ('a', 2, 200, NULL);",
+            )
+            .unwrap();
+        }
+        let comment = |c: &Connection| -> Option<String> {
+            c.query_row("SELECT comment FROM message_comments WHERE member='a' AND msg_id=1", [], |r| r.get(0)).ok()
+        };
+
+        let c = open_user_db(&path).unwrap();
+        assert_eq!(comment(&c).as_deref(), Some("旧コメント"));
+        let favs: i64 = c.query_row("SELECT COUNT(*) FROM favorites", [], |r| r.get(0)).unwrap();
+        assert_eq!(favs, 2); // お気に入り自体は残る
+        c.execute("DELETE FROM message_comments WHERE member='a' AND msg_id=1", []).unwrap();
+        drop(c);
+
+        let c = open_user_db(&path).unwrap();
+        assert_eq!(comment(&c), None);
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

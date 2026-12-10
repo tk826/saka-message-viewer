@@ -99,6 +99,7 @@ pub async fn start(State(st): State<AppState>, RawQuery(q): RawQuery) -> ApiResu
     if mode != "incremental" && mode != "full" {
         return Err(ApiError::bad_request(format!("invalid mode: {mode}, expected 'incremental' or 'full'")));
     }
+    crate::routes::admin::ensure_reset_settled(&st)?;
     try_start(&st, &mode, member.clone())?;
     Ok(Json(json!({ "status": "started", "mode": mode, "member": member })))
 }

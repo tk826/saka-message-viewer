@@ -31,6 +31,9 @@ pub struct FileEntry {
 pub struct ScanScope {
     pub members: Vec<String>,
     pub member_yearmonths: HashMap<String, Option<HashSet<String>>>,
+    /// 取り込み済みのメンバーのうち、保存フォルダに見つからなかったもの(全行を missing にする)。
+    /// 一部のフォルダを読めなかった走査では、見落としかもしれないので空にする
+    pub absent_members: Vec<String>,
 }
 
 impl ScanScope {
@@ -143,10 +146,31 @@ fn looks_like_member_dir(d: &Path, known: &HashSet<String>) -> bool {
     })
 }
 
+/// メンバーディレクトリの列挙結果。
+struct MemberDirs {
+    /// (member_dir, member, group)
+    dirs: Vec<(PathBuf, String, Option<String>)>,
+    /// 途中のフォルダをすべて読めたか(読めなかったフォルダの下にいるメンバーは列挙から漏れている)
+    complete: bool,
+}
+
 /// (member_dir, member, group) を列挙する。
-fn iter_member_dirs(root: &Path, known: &HashSet<String>) -> Vec<(PathBuf, String, Option<String>)> {
+/// 保存フォルダ自体を読めなければ Err(読めない保存フォルダを「空」と扱うと、取り込みが何もせずに成功し、
+/// `--rebuild` ではインデックスが空になる)。
+fn iter_member_dirs(root: &Path, known: &HashSet<String>) -> Result<MemberDirs, String> {
     let mut out = Vec::new();
-    let mut tops: Vec<PathBuf> = list_dir(root).into_iter().filter(|p| p.is_dir()).collect();
+    let mut complete = true;
+    let entries = std::fs::read_dir(root)
+        .and_then(|it| it.map(|e| e.map(|e| e.path())).collect::<std::io::Result<Vec<_>>>())
+        .map_err(|e| format!("保存フォルダを読めませんでした: {}: {e}", root.display()))?;
+    let mut tops = Vec::new();
+    for p in entries {
+        match entry_kind(&p) {
+            Some(true) => tops.push(p),
+            Some(false) => {}
+            None => complete = false,
+        }
+    }
     sort_paths(&mut tops);
     for top in tops {
         if looks_like_member_dir(&top, known) {
@@ -155,7 +179,11 @@ fn iter_member_dirs(root: &Path, known: &HashSet<String>) -> Vec<(PathBuf, Strin
             continue;
         }
         // メンバーでなければグループ。その下をメンバーとして調べる
-        let mut subs: Vec<PathBuf> = list_dir(&top).into_iter().filter(|p| p.is_dir()).collect();
+        let Some(items) = try_list_dir(&top) else {
+            complete = false;
+            continue;
+        };
+        let mut subs: Vec<PathBuf> = items.into_iter().filter(|p| p.is_dir()).collect();
         sort_paths(&mut subs);
         for sub in subs {
             if looks_like_member_dir(&sub, known) {
@@ -163,7 +191,12 @@ fn iter_member_dirs(root: &Path, known: &HashSet<String>) -> Vec<(PathBuf, Strin
             }
         }
     }
-    out
+    Ok(MemberDirs { dirs: out, complete })
+}
+
+/// 保存フォルダにいるメンバーの名前(取り込み済みのメンバーが新しい保存フォルダに何人いるかを数えるため)。
+pub fn member_names(root: &Path, known: &HashSet<String>) -> Result<HashSet<String>, String> {
+    Ok(iter_member_dirs(root, known)?.dirs.into_iter().map(|(_, m, _)| m).collect())
 }
 
 /// `recent_yearmonths` で数える月数の上限(100年)。設定ミスで巨大な値が入っても取り込みが止まらないように。
@@ -328,16 +361,27 @@ pub fn discover_files(
     incremental_months: u32,
     only_member: Option<&str>,
     known: &HashSet<String>,
-) -> (Vec<FileEntry>, ScanScope) {
+) -> Result<(Vec<FileEntry>, ScanScope), String> {
     let recent = (mode == "incremental").then(|| recent_yearmonths(incremental_months));
-    let targets: Vec<_> = iter_member_dirs(root, known)
+    let found = iter_member_dirs(root, known)?;
+    let mut scope = ScanScope::default();
+    if found.complete {
+        let present: HashSet<&str> = found.dirs.iter().map(|(_, m, _)| m.as_str()).collect();
+        scope.absent_members = known
+            .iter()
+            .filter(|m| only_member.is_none_or(|o| o == m.as_str()) && !present.contains(m.as_str()))
+            .cloned()
+            .collect();
+        scope.absent_members.sort();
+    }
+    let targets: Vec<_> = found
+        .dirs
         .into_iter()
         .filter(|(_, m, _)| only_member.is_none_or(|o| o == m))
         .collect();
 
-    let mut scope = ScanScope::default();
     if targets.is_empty() {
-        return (Vec::new(), scope);
+        return Ok((Vec::new(), scope));
     }
 
     // メンバー単位で並列に走査する(ネットワークドライブではディレクトリ列挙の待ちが大きい)。
@@ -355,7 +399,7 @@ pub fn discover_files(
             scope.add(member, ym.as_deref());
         }
     }
-    (entries, scope)
+    Ok((entries, scope))
 }
 
 #[cfg(test)]

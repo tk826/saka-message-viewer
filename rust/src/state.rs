@@ -27,6 +27,9 @@ pub struct ReindexStatus {
 pub struct ReindexCtl {
     pub run_lock: Arc<tokio::sync::Mutex<()>>,
     pub running: AtomicBool,
+    /// 初期化は済んだが、初期化中の印(`.reset-pending`)に完了を記録できていない。記録できるまで、保存フォルダの設定と
+    /// 取り込みを断る(印が「実行中」のまま再起動すると、その後に書いたデータまで初期化されるため)
+    pub reset_unsettled: AtomicBool,
     /// 直接ロックせず `status()` を使う
     status: Mutex<ReindexStatus>,
 }

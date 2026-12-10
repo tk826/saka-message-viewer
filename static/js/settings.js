@@ -19,6 +19,16 @@ export const Settings = {
       // 日本語のフォルダ名を入力中の、変換を確定する Enter では保存しない
       if (e.key === "Enter" && !isImeComposing(e)) this.save();
     });
+    // 選択を求めたときのフォルダから書き換えたら、選択欄は引っ込める(保存し直すと改めて尋ねる)
+    qs("#settingsRootInput").addEventListener("input", () => this.hideRootChoice());
+    qs("#settingsRelocateBtn").addEventListener("click", () => this.save("relocate"));
+    qs("#settingsReplaceBtn").addEventListener("click", () => {
+      const ok = window.confirm(
+        "DB・サムネイル・お気に入り・コメント・表示設定をすべて削除してから、新しいフォルダを取り込みます。この操作は元に戻せません。実行しますか？"
+      );
+      if (ok) this.save("replace");
+    });
+    qs("#settingsChoiceCancelBtn").addEventListener("click", () => this.hideRootChoice());
     qs("#settingsReindexBtn").addEventListener("click", () => this.startFullReindex());
     qs("#settingsDeleteMemberBtn").addEventListener("click", () => this.deleteMember());
     qs("#settingsResetBtn").addEventListener("click", () => this.reset());
@@ -61,6 +71,7 @@ export const Settings = {
 
   open(forced = false) {
     qs("#settingsError").classList.add("hidden");
+    this.hideRootChoice();
     // 閉じたときに、開く前のフォーカス位置(設定ボタンなど)へ戻す
     this._returnFocus = document.activeElement;
     qs("#settingsModal").classList.remove("hidden");
@@ -153,7 +164,33 @@ export const Settings = {
     }
   },
 
-  async save() {
+  // 取り込み済みのデータがある状態で別のフォルダを保存しようとしたときに、引き継ぐか初期化するかを選んでもらう。
+  // data: 409 mode_required の応答(members_total, members_found)
+  showRootChoice(data) {
+    const total = data.members_total ?? 0;
+    const found = data.members_found ?? 0;
+    const lines = [
+      `現在とは別のフォルダです。新しいフォルダには、取り込み済みのメンバー${total}人のうち${found}人がいます。`,
+    ];
+    if (found === 0) lines.push("取り込み済みのメンバーが1人もいないため、別のデータの可能性が高いです。");
+    lines.push(
+      "",
+      "・引き継ぐ: 同じデータを移した場合。お気に入り・コメントを残したまま全期間を取り込み直します。新しいフォルダに無いメッセージは「見つかりません」と表示されます。",
+      "・初期化して切り替える: 別のデータの場合。DB・お気に入り・コメント・表示設定をすべて削除してから取り込みます（元に戻せません）。"
+    );
+    qs("#settingsRootChoiceText").textContent = lines.join("\n");
+    qs("#settingsRootChoice").classList.remove("hidden");
+    qs("#settingsSaveBtn").classList.add("hidden");
+    qs("#settingsRelocateBtn").focus();
+  },
+
+  hideRootChoice() {
+    qs("#settingsRootChoice").classList.add("hidden");
+    qs("#settingsSaveBtn").classList.remove("hidden");
+  },
+
+  // mode: 別のフォルダに変えるときの扱い(null: 尋ねる / "relocate": 引き継ぐ / "replace": 初期化して切り替える)
+  async save(mode = null) {
     const input = qs("#settingsRootInput");
     const root = input.value.trim();
     const errEl = qs("#settingsError");
@@ -163,16 +200,20 @@ export const Settings = {
       errEl.classList.remove("hidden");
       return;
     }
-    const btn = qs("#settingsSaveBtn");
-    btn.disabled = true;
+    const btns = ["#settingsSaveBtn", "#settingsRelocateBtn", "#settingsReplaceBtn", "#settingsChoiceCancelBtn"].map((s) => qs(s));
+    for (const b of btns) b.disabled = true;
     try {
       const res = await fetchWithTimeout("/api/settings", {
         timeoutMs: MUTATION_TIMEOUT_MS,
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ root }),
+        body: JSON.stringify(mode ? { root, mode } : { root }),
       });
       const data = await res.json().catch(() => ({}));
+      if (res.status === 409 && data.status === "mode_required") {
+        this.showRootChoice(data);
+        return;
+      }
       if (res.status === 409) {
         // 取り込み・メンバー削除・初期化の最中は保存先を変えられない(保存はされていない)
         throw new Error("取り込み・削除・初期化の実行中は保存先を変更できません。終わってからもう一度保存してください");
@@ -181,6 +222,15 @@ export const Settings = {
         throw new Error(data.detail || `HTTP ${res.status}`);
       }
       this.configured = true;
+      this.hideRootChoice();
+      if (mode === "replace") {
+        // お気に入り・表示設定なども消えたので、画面ごと読み直す(取り込みの進捗は読み直した画面が表示する)
+        this.close();
+        toast("初期化して保存先フォルダを切り替えました。取り込みを開始します。");
+        if (data.root_env_override) this.warnEnvOverride(data);
+        setTimeout(() => location.reload(), data.root_env_override ? 2500 : 600);
+        return;
+      }
       this.close();
       this.warnEnvOverride(data);
       if (data.index_started === false) {
@@ -188,7 +238,9 @@ export const Settings = {
         // 実行中の処理があれば poll がその進捗を表示する
         toast("保存先フォルダを設定しました。実行中の処理が終わってから「更新」で取り込んでください。");
       } else {
-        toast("保存先フォルダを設定しました。取り込みを開始します。");
+        toast(data.index_mode === "full"
+          ? "保存先フォルダを変更しました。全期間の取り込みを開始します。"
+          : "保存先フォルダを設定しました。取り込みを開始します。");
         Reindex.showRunning({ phase: "scanning", message: "取り込みを開始しています..." });
         Reindex.startActivePolling();
       }
@@ -199,7 +251,7 @@ export const Settings = {
       errEl.textContent = e.message;
       errEl.classList.remove("hidden");
     } finally {
-      btn.disabled = false;
+      for (const b of btns) b.disabled = false;
     }
   },
 

@@ -52,19 +52,27 @@ export const App = {
     await Sidebar.load();
   },
 
+  // メンバー選択・ジャンプの通し番号。待っている間に次の操作があったら、古い操作はタイムラインを開かずに終える
+  // (お気に入りの取得などの応答が前後すると、サイドバーの選択と違うメンバーのタイムラインが開くため)
+  _navSeq: 0,
+
   async selectMember(member) {
+    const seq = ++this._navSeq;
     Sidebar.setSelected(member);
     Timeline.setHighlightTerms([]);
     CalendarPanel.close();
     // メディア・お気に入りタブは次に開いたときにメンバーの違いを見て読み直す。検索結果はそのまま残す
     MainTabs.show("timeline");
     await Favorites.loadForMember(member);
+    if (seq !== this._navSeq) return;
     await Timeline.loadInitial(member, null);
   },
 
   async jumpToDate(member, dateStr) {
+    const seq = ++this._navSeq;
     try {
       const data = await fetchJson(`/api/jump?member=${encodeURIComponent(member)}&date=${dateStr}`);
+      if (seq !== this._navSeq) return;
       if (data.ts == null) {
         toast("その日付付近にメッセージが見つかりませんでした", true);
         return;
@@ -72,9 +80,11 @@ export const App = {
       Sidebar.setSelected(member);
       MainTabs.show("timeline");
       if (member !== Favorites._loadedMember) await Favorites.loadForMember(member);
+      if (seq !== this._navSeq) return;
       Timeline.setHighlightTerms([]);
       await Timeline.loadInitial(member, data.ts);
     } catch (e) {
+      if (seq !== this._navSeq) return;
       console.error(e);
       toast("ジャンプに失敗しました: " + e.message, true);
     }
@@ -82,9 +92,11 @@ export const App = {
 
   // highlightTerms: 検索結果から飛んできた場合の強調表示対象の語
   async jumpToMessage(member, ts, msgId = null, highlightTerms = []) {
+    const seq = ++this._navSeq;
     Sidebar.setSelected(member);
     MainTabs.show("timeline");
     if (member !== Favorites._loadedMember) await Favorites.loadForMember(member);
+    if (seq !== this._navSeq) return;
     Timeline.setHighlightTerms(highlightTerms);
     await Timeline.loadInitial(member, ts, msgId);
   },

@@ -539,6 +539,92 @@ fn summary_count(out: &str, label: &str) -> i64 {
     line[label.len()..].trim().parse().unwrap()
 }
 
+/// 取り込み済みの状態で別の保存フォルダ(member_a だけがいる)を用意する。member_a の msg 1 にお気に入りとコメントを付ける。
+fn indexed_with_second_root() -> (Server, String) {
+    let srv = Server::indexed();
+    srv.post("/api/favorites", &json!({ "member": "member_a", "msg_id": 1 }));
+    srv.put("/api/comments", &json!({ "member": "member_a", "msg_id": 1, "comment": "x" }));
+    let root2 = srv.sandbox.join("messages2");
+    copy_dir(&srv.root.join("member_a"), &root2.join("member_a"));
+    (srv, root2.to_string_lossy().into_owned())
+}
+
+fn member_messages(srv: &Server, member: &str) -> Vec<Value> {
+    srv.get_json("/api/messages", &[("member", member), ("limit", "100")])["messages"].as_array().unwrap().clone()
+}
+
+/// 取り込み済みのデータがある状態で別のフォルダに変えるときは、移設か別のデータかの指定を求める(409 mode_required)。
+/// 新しいフォルダにいる取り込み済みのメンバーの数を添え、何も保存しない。同じフォルダなら尋ねずに差分取り込み。
+#[test]
+fn settings_root_change_requires_mode() {
+    let (srv, root2) = indexed_with_second_root();
+    let before = srv.config_json()["root"].clone();
+    let r = srv.post("/api/settings", &json!({ "root": root2 }));
+    assert_eq!(r.status, 409);
+    assert_eq!(r.json(), json!({ "status": "mode_required", "members_total": 2, "members_found": 1 }));
+    assert_eq!(srv.config_json()["root"], before);
+    assert_eq!(srv.get_json("/api/reindex/status", &[])["running"], json!(false));
+
+    let r = srv.post("/api/settings", &json!({ "root": root2, "mode": "move" }));
+    assert_eq!(r.status, 400);
+    let nope = srv.sandbox.join("nope").to_string_lossy().into_owned();
+    assert_eq!(srv.post("/api/settings", &json!({ "root": nope })).status, 400);
+
+    // 同じフォルダ(末尾の区切り文字付き)は尋ねない
+    let same = format!("{}{}", srv.root.to_string_lossy(), std::path::MAIN_SEPARATOR);
+    let r = srv.post("/api/settings", &json!({ "root": same }));
+    assert_eq!(r.status, 200, "{:?}", r.json());
+    assert_eq!(r.json()["index_mode"], json!("incremental"));
+    srv.wait_reindex_idle();
+}
+
+/// 移設(relocate): データを引き継いで全期間を取り込む。新しいフォルダにいないメンバーは全行が missing になる
+/// (行・お気に入り・コメントは残る)。
+#[test]
+fn settings_root_relocate_keeps_data() {
+    let (srv, root2) = indexed_with_second_root();
+    let r = srv.post("/api/settings", &json!({ "root": root2, "mode": "relocate" }));
+    assert_eq!(r.status, 200, "{:?}", r.json());
+    assert_eq!(r.json()["index_mode"], json!("full"));
+    let st = srv.wait_reindex_idle();
+    assert_eq!(st["last_error"], Value::Null, "{st}");
+    assert_eq!(srv.config_json()["root"], json!(root2));
+
+    let b = member_messages(&srv, "member_b");
+    assert!(!b.is_empty() && b.iter().all(|m| m["missing"] == json!(true)), "{b:?}");
+    let a = member_messages(&srv, "member_a");
+    assert!(a.iter().all(|m| m["missing"] == json!(false)), "{a:?}");
+    assert_eq!(a.iter().find(|m| m["msg_id"] == json!(1)).unwrap()["comment"], json!("x"));
+    assert_eq!(srv.get_json("/api/favorites", &[])["favorites"].as_array().unwrap().len(), 1);
+
+    // 元のフォルダに戻せば missing は解ける
+    let back = srv.root.to_string_lossy().into_owned();
+    assert_eq!(srv.post("/api/settings", &json!({ "root": back, "mode": "relocate" })).status, 200);
+    srv.wait_reindex_idle();
+    assert!(member_messages(&srv, "member_b").iter().all(|m| m["missing"] == json!(false)));
+}
+
+/// 別のデータ(replace): 初期化してから設定し、新しいフォルダだけを取り込む。旧データのお気に入り・コメントは付かない。
+#[test]
+fn settings_root_replace_resets_first() {
+    let (srv, root2) = indexed_with_second_root();
+    let r = srv.post("/api/settings", &json!({ "root": root2, "mode": "replace" }));
+    assert_eq!(r.status, 200, "{:?}", r.json());
+    let st = srv.wait_reindex_idle();
+    assert_eq!(st["last_error"], Value::Null, "{st}");
+    assert_eq!(srv.config_json()["root"], json!(root2));
+    let threads = srv.get_json("/api/threads", &[]);
+    assert_eq!(threads.as_array().unwrap().iter().map(|t| t["member"].clone()).collect::<Vec<_>>(), vec![json!("member_a")]);
+    assert_eq!(srv.get_json("/api/favorites", &[])["favorites"], json!([]));
+    let a = member_messages(&srv, "member_a");
+    assert_eq!(a.iter().find(|m| m["msg_id"] == json!(1)).unwrap()["comment"], Value::Null);
+
+    // フォルダが無ければ、初期化せずに400
+    let nope = srv.sandbox.join("nope").to_string_lossy().into_owned();
+    assert_eq!(srv.post("/api/settings", &json!({ "root": nope, "mode": "replace" })).status, 400);
+    assert_eq!(srv.get_json("/api/threads", &[]).as_array().unwrap().len(), 1);
+}
+
 /// `index` の正常系。`--no-thumbs` ならサムネを作らず、`--full --only-member` はそのメンバーだけを全期間走査する。
 /// サーバを起動すれば、取り込んだ内容がそのまま見える。
 #[test]
@@ -696,6 +782,7 @@ fn reset() {
     // 2回続けても成功する
     assert_eq!(srv.post("/api/reset", &json!({})).status, 200);
     assert_eq!(resetting_leftovers(&data), Vec::<String>::new()); // 一時的な名前のものは残らない
+    assert!(!data.join(".reset-pending").exists()); // 初期化中の印も残らない
 }
 
 /// data/ に残っている、初期化の一時的な名前(`*.resetting`)のもの。
@@ -756,6 +843,274 @@ fn reset_leftovers_are_cleaned_on_startup() {
     let srv = Server::restart(sandbox);
     assert_eq!(resetting_leftovers(&srv.data_dir()), Vec::<String>::new());
     assert_eq!(srv.get_json("/api/threads", &[]).as_array().unwrap().len(), 2); // 本物には触れない
+}
+
+/// 初期化が途中で止まった(初期化中の印が残った)状態で起動すると、初期化を最後まで行う。
+/// 止まった時点ごとに試す: 印を作った直後 / index.db だけ一時的な名前にした後 / 全部一時的な名前にした後。
+#[test]
+fn interrupted_reset_is_finished_on_startup() {
+    for moved in [&[][..], &["index.db"][..], &["index.db", "user.db", "thumbs.db"][..]] {
+        let srv = Server::indexed();
+        srv.post("/api/favorites", &json!({ "member": "member_a", "msg_id": 1 }));
+        let data = srv.data_dir();
+        let sandbox = srv.stop_keep();
+        std::fs::write(data.join(".reset-pending"), b"pending").unwrap();
+        for name in moved {
+            std::fs::rename(data.join(name), data.join(format!("{name}.resetting"))).unwrap();
+        }
+        let srv = Server::restart(sandbox);
+        assert_eq!(srv.get_json("/api/threads", &[]), json!([]), "moved={moved:?}");
+        assert_eq!(srv.get_json("/api/favorites", &[])["favorites"], json!([]), "moved={moved:?}");
+        assert_eq!(srv.get(&thumb_url("member_a", 6)).status, 404, "moved={moved:?}");
+        assert_eq!(srv.get_json("/api/settings", &[])["configured"], json!(false), "moved={moved:?}");
+        assert_eq!(srv.config_json()["root"], json!(""), "moved={moved:?}");
+        assert_eq!(resetting_leftovers(&data), Vec::<String>::new(), "moved={moved:?}");
+        assert!(!data.join(".reset-pending").exists(), "moved={moved:?}");
+        // その後は普通に使い始められる
+        srv.configure_and_index();
+        assert_eq!(srv.get_json("/api/threads", &[]).as_array().unwrap().len(), 2);
+    }
+}
+
+/// CLI の取り込みも、途中で止まった初期化を先に最後まで行う(root が空になるので取り込みはエラー)。
+#[test]
+fn cli_index_finishes_interrupted_reset() {
+    let sandbox = Server::indexed().stop_keep();
+    let data = sandbox.join("data");
+    std::fs::write(data.join(".reset-pending"), b"pending").unwrap();
+    let (code, out) = run_cli(&sandbox, &["index", "--no-thumbs"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(!data.join(".reset-pending").exists(), "{out}");
+    let cfg: Value = serde_json::from_str(&std::fs::read_to_string(Server::config_path(&sandbox)).unwrap()).unwrap();
+    assert_eq!(cfg["root"], json!(""));
+    let srv = Server::restart(sandbox);
+    assert_eq!(srv.get_json("/api/threads", &[]), json!([]));
+}
+
+/// 保存フォルダを読めないときは、取り込みをエラーにする(空のフォルダとして扱わない)。
+/// `--rebuild` は既存の index.db を消さない。読める空のフォルダなら成功する。
+#[test]
+fn cli_index_fails_when_root_is_unreadable() {
+    let sandbox = Server::indexed().stop_keep();
+    let root = sandbox.join("messages");
+    let moved = sandbox.join("messages_moved");
+    std::fs::rename(&root, &moved).unwrap();
+    for args in [&["index", "--rebuild", "--no-thumbs"][..], &["index", "--full", "--no-thumbs"][..], &["index", "--no-thumbs"][..]] {
+        let (code, out) = run_cli(&sandbox, args);
+        assert_eq!(code, 1, "{args:?} {out}");
+        assert!(out.contains("保存フォルダを読めませんでした"), "{args:?} {out}");
+    }
+    std::fs::rename(&moved, &root).unwrap();
+    let srv = Server::restart(sandbox);
+    assert_eq!(srv.get_json("/api/threads", &[]).as_array().unwrap().len(), 2); // 何も消えていない
+    let sandbox = srv.stop_keep();
+
+    // 読める空のフォルダは「メッセージが無い」として成功する
+    std::fs::rename(&root, &moved).unwrap();
+    std::fs::create_dir_all(&root).unwrap();
+    let (code, out) = run_cli(&sandbox, &["index", "--rebuild", "--no-thumbs"]);
+    assert_eq!(code, 0, "{out}");
+    let srv = Server::restart(sandbox);
+    assert_eq!(srv.get_json("/api/threads", &[]), json!([]));
+}
+
+/// 初期化の印を消せなくても(他のプロセスが削除を許さずに開いている)、中身に完了を記録するので、
+/// その後に設定・取り込んだデータは再起動で消えない。完了・取り消し済みの印が残っていても起動時に初期化しない。
+#[cfg(windows)]
+#[test]
+fn undeletable_reset_marker_does_not_reset_again() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let srv = Server::indexed();
+    let data = srv.data_dir();
+    let marker = data.join(".reset-pending");
+    std::fs::write(&marker, b"").unwrap();
+    // 読み書きは共有し、削除は許さない(FILE_SHARE_READ | FILE_SHARE_WRITE)
+    let held = std::fs::OpenOptions::new().read(true).write(true).share_mode(1 | 2).open(&marker).unwrap();
+    assert_eq!(srv.post("/api/reset", &json!({})).status, 200);
+    drop(held);
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "done");
+    srv.configure_and_index();
+    let sandbox = srv.stop_keep();
+    let srv = Server::restart(sandbox);
+    assert_eq!(srv.get_json("/api/threads", &[]).as_array().unwrap().len(), 2);
+    assert_eq!(srv.get_json("/api/settings", &[])["configured"], json!(true));
+    assert!(!marker.exists()); // 済んだ印は起動時に片付ける
+}
+
+/// 完了・取り消し済み(や書きかけで空)の印が残っていても、起動時に初期化しない。
+#[test]
+fn settled_reset_marker_is_only_cleaned_on_startup() {
+    for state in ["done", "cancelled", ""] {
+        let srv = Server::indexed();
+        let data = srv.data_dir();
+        let sandbox = srv.stop_keep();
+        std::fs::write(data.join(".reset-pending"), state).unwrap();
+        let srv = Server::restart(sandbox);
+        assert_eq!(srv.get_json("/api/threads", &[]).as_array().unwrap().len(), 2, "state={state:?}");
+        assert_eq!(srv.get_json("/api/settings", &[])["configured"], json!(true), "state={state:?}");
+        assert!(!data.join(".reset-pending").exists(), "state={state:?}");
+    }
+}
+
+/// 保存フォルダに、データフォルダや初期化で消すもの(旧版のサムネのフォルダ)と重なるフォルダは指定できない。
+/// 別のデータへの切り替え(replace)でも、何も消さずに400。ジャンクションで同じ実体を指していても同じ。
+#[test]
+fn settings_rejects_root_overlapping_data_dir() {
+    let srv = Server::indexed();
+    let data = srv.data_dir();
+    let thumbs = data.join("thumbs");
+    let src = thumbs.join("other_member").join("1_0_20201201120000.txt");
+    std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+    std::fs::write(&src, "x").unwrap();
+    let before = srv.config_json()["root"].clone();
+    let mut roots = vec![thumbs.clone(), thumbs.join("other_member"), data.clone(), srv.sandbox.clone()];
+    #[cfg(windows)]
+    {
+        let link = srv.sandbox.join("thumbs_link");
+        let st = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&thumbs)
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "{st:?}");
+        roots.push(link);
+    }
+    for root in &roots {
+        for body in [json!({ "root": root }), json!({ "root": root, "mode": "replace" }), json!({ "root": root, "mode": "relocate" })] {
+            let r = srv.post("/api/settings", &body);
+            assert_eq!(r.status, 400, "{body}");
+            assert!(r.json()["detail"].as_str().unwrap().contains("データフォルダ"), "{body} {:?}", r.json());
+        }
+    }
+    assert!(src.exists());
+    assert_eq!(srv.config_json()["root"], before);
+    assert_eq!(srv.get_json("/api/threads", &[]).as_array().unwrap().len(), 2);
+}
+
+/// `index --rebuild` が走査の後で失敗しても(サムネを thumbs.db に保存できない)、元の index.db は残る。
+/// 失敗の原因を取り除けば、作り直した内容に置き換わる。
+#[test]
+fn cli_rebuild_failure_keeps_old_index() {
+    let srv = Server::indexed();
+    let root = srv.root.clone();
+    let data = srv.data_dir();
+    let sandbox = srv.stop_keep();
+    let month = root.join("member_a/2026/202608");
+    std::fs::copy(month.join("6_1_20260807000000.jpg"), month.join("10_1_20260811000000.jpg")).unwrap();
+    let thumbs_db = || rusqlite::Connection::open(data.join("thumbs.db")).unwrap();
+    thumbs_db()
+        .execute_batch("CREATE TRIGGER fail_thumbs BEFORE INSERT ON thumbs BEGIN SELECT RAISE(ABORT, 'test'); END;")
+        .unwrap();
+
+    let (code, out) = run_cli(&sandbox, &["index", "--rebuild"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(!data.join("index.db.rebuilding").exists());
+    let srv = Server::restart(sandbox);
+    let ids: Vec<Value> = member_messages(&srv, "member_a").iter().map(|m| m["msg_id"].clone()).collect();
+    assert!(ids.contains(&json!(1)) && !ids.contains(&json!(10)), "{ids:?}");
+    assert!(srv.get_json("/api/search", &[("q", "ライブ")])["total"].as_i64().unwrap() > 0);
+    let sandbox = srv.stop_keep();
+
+    thumbs_db().execute_batch("DROP TRIGGER fail_thumbs;").unwrap();
+    let (code, out) = run_cli(&sandbox, &["index", "--rebuild"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(!data.join("index.db.rebuilding").exists());
+    let srv = Server::restart(sandbox);
+    let ids: Vec<Value> = member_messages(&srv, "member_a").iter().map(|m| m["msg_id"].clone()).collect();
+    assert!(ids.contains(&json!(10)), "{ids:?}");
+    assert_eq!(srv.get(&thumb_url("member_a", 10)).status, 200);
+}
+
+/// index.db の member_a の msg_id 一覧(SQLite で直接読む。-wal があれば SQLite がそれも読む)。
+fn index_db_ids(data: &Path) -> Vec<i64> {
+    let c = rusqlite::Connection::open(data.join("index.db")).unwrap();
+    let mut stmt = c.prepare("SELECT msg_id FROM messages WHERE member='member_a' ORDER BY msg_id").unwrap();
+    stmt.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+}
+
+/// index.db に「コミット済みで、本体に書き戻されていない変更が -wal にだけある」状態を作る(取り込み中に強制終了した状態)。
+/// member_a の msg_id 99 を、元ファイルの無い行として足す。
+fn leave_commit_only_in_wal(data: &Path) {
+    let db = data.join("index.db");
+    let wal = data.join("index.db-wal");
+    let snap = data.join("snapshot");
+    std::fs::create_dir_all(&snap).unwrap();
+    {
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.pragma_update(None, "journal_mode", "WAL").unwrap();
+        c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint=0;").unwrap();
+        c.execute(
+            "INSERT INTO messages (member, group_, msg_id, ts, ts_raw, body, media, kind, flag, thumb, missing)
+             VALUES ('member_a', NULL, 99, 1786400000, '20260811000000', 'WAL にだけある', NULL, 'text', 0, NULL, 0)",
+            [],
+        )
+        .unwrap();
+        // 閉じると書き戻されるので、閉じる前の本体と -wal を写しておく
+        std::fs::copy(&db, snap.join("index.db")).unwrap();
+        std::fs::copy(&wal, snap.join("index.db-wal")).unwrap();
+    }
+    std::fs::copy(snap.join("index.db"), &db).unwrap();
+    std::fs::copy(snap.join("index.db-wal"), &wal).unwrap();
+    let _ = std::fs::remove_file(data.join("index.db-shm"));
+    // 本体だけでは msg_id 99 が見えない(= 99 は -wal にだけある)ことを確かめる
+    let only_main = snap.join("main_only.db");
+    std::fs::copy(snap.join("index.db"), &only_main).unwrap();
+    let c = rusqlite::Connection::open(&only_main).unwrap();
+    let n: i64 = c.query_row("SELECT COUNT(*) FROM messages WHERE msg_id=99", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 0);
+    drop(c);
+    std::fs::remove_dir_all(&snap).unwrap();
+}
+
+/// `index --rebuild` で index.db を置き換えられなかったとき(他のプロセスが削除を許さずに開いている)、元の -wal にだけあった
+/// コミット済みの行も失わない。置き換えられたときは、元の -wal の行は新しい DB に混ざらない。
+#[cfg(windows)]
+#[test]
+fn cli_rebuild_replace_failure_keeps_commits_in_wal() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let srv = Server::indexed();
+    let data = srv.data_dir();
+    let sandbox = srv.stop_keep();
+    leave_commit_only_in_wal(&data);
+
+    // 読み書きは共有し、削除(名前の変更による置き換え)は許さない
+    let held = std::fs::OpenOptions::new().read(true).write(true).share_mode(1 | 2).open(data.join("index.db")).unwrap();
+    let (code, out) = run_cli(&sandbox, &["index", "--rebuild", "--no-thumbs"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("置き換えられませんでした"), "{out}");
+    drop(held);
+    let ids = index_db_ids(&data);
+    assert!(ids.contains(&1) && ids.contains(&99), "{ids:?}");
+    assert!(!data.join("index.db.rebuilding").exists());
+
+    let (code, out) = run_cli(&sandbox, &["index", "--rebuild", "--no-thumbs"]);
+    assert_eq!(code, 0, "{out}");
+    let ids = index_db_ids(&data);
+    assert!(ids.contains(&1) && !ids.contains(&99), "{ids:?}");
+    let _ = std::fs::remove_dir_all(&sandbox);
+}
+
+/// 元の index.db を他の接続が使っていて WAL を書き戻せないときは、置き換えずに失敗する(-wal にだけある行も残る)。
+#[test]
+fn cli_rebuild_fails_when_old_wal_cannot_be_folded() {
+    let srv = Server::indexed();
+    let data = srv.data_dir();
+    let sandbox = srv.stop_keep();
+    leave_commit_only_in_wal(&data);
+    {
+        // 読み取りのトランザクションを開いたままにする(書き戻し・ジャーナルの切り替えができない)
+        let c = rusqlite::Connection::open(data.join("index.db")).unwrap();
+        c.execute_batch("BEGIN; SELECT COUNT(*) FROM messages;").unwrap();
+        let (code, out) = run_cli(&sandbox, &["index", "--rebuild", "--no-thumbs"]);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("index.db は置き換えていません") || out.contains("locked"), "{out}");
+        c.execute_batch("ROLLBACK;").unwrap();
+    }
+    let ids = index_db_ids(&data);
+    assert!(ids.contains(&1) && ids.contains(&99), "{ids:?}");
+    assert!(!data.join("index.db.rebuilding").exists());
+    let _ = std::fs::remove_dir_all(&sandbox);
 }
 
 #[test]

@@ -263,7 +263,15 @@ fn checkpoint_if_wal_large(conn: &Connection, db_path: &Path) -> rusqlite::Resul
     Ok(())
 }
 
-fn rebuild_db(db_path: &Path) -> Result<(), IndexError> {
+/// `--rebuild` で作る作業用の index.db。全体が成功してから本物と置き換える(失敗しても元のインデックスが残るように)。
+fn rebuild_work_path(db_path: &Path) -> PathBuf {
+    let mut p = db_path.as_os_str().to_owned();
+    p.push(".rebuilding");
+    PathBuf::from(p)
+}
+
+/// DB 本体と `-wal`・`-shm` を消す。無ければ成功扱い。
+fn remove_db_files(db_path: &Path) -> Result<(), IndexError> {
     for suffix in ["", "-wal", "-shm"] {
         let mut p = db_path.as_os_str().to_owned();
         p.push(suffix);
@@ -278,6 +286,85 @@ fn rebuild_db(db_path: &Path) -> Result<(), IndexError> {
                 )));
             }
         }
+    }
+    Ok(())
+}
+
+/// 再構築の後始末。成功したら作業用の DB で本物を置き換え、失敗したら作業用の DB を捨てる(本物はそのまま)。
+fn finish_rebuild(db_path: &Path, result: Result<(), IndexError>) -> Result<(), IndexError> {
+    let work = rebuild_work_path(db_path);
+    let result = result.and_then(|()| replace_with_rebuilt(&work, db_path));
+    if result.is_err() {
+        if let Err(de) = remove_db_files(&work) {
+            logln!("[index] warning: 作業用の DB を削除できませんでした(次の --rebuild で消します): {de}");
+        }
+        logln!("[index] 再構築に失敗したため、元の index.db はそのまま残しました");
+    }
+    result
+}
+
+/// 作業用の DB(`work`)で `db_path` を置き換える。失敗しても `db_path` のコミット済みの内容はすべて読める状態で残る。
+fn replace_with_rebuilt(work: &Path, db_path: &Path) -> Result<(), IndexError> {
+    // 作業用の DB と元の DB の両方で、WAL を本体に書き戻してから閉じる。
+    // - 作業用: -wal を残したまま名前を変えると、書いた内容の一部を失う
+    // - 元: コミット済みで本体に書き戻されていない変更が -wal に残っていることがある(取り込み中の強制終了など)。
+    //   -wal をファイル操作で消すと、置き換えに失敗したときにその変更が失われる。置き換えに成功したときに
+    //   元の WAL が新しい DB に適用されることも防ぐ
+    // -wal は SQLite 自身に片付けさせる(ジャーナルを DELETE に切り替えて閉じる)。書き戻せなければ置き換えない
+    fold_wal(work)?;
+    if db_path.exists() {
+        fold_wal(db_path)?;
+    }
+    std::fs::rename(work, db_path).map_err(|e| {
+        IndexError::Failed(format!(
+            "{} を置き換えられませんでした(他のプロセスが開いている可能性があります。元の index.db はそのままです): {e}",
+            db_path.display()
+        ))
+    })?;
+    // 作業用・元の -shm などが残っていれば消す(どちらも WAL は書き戻し済みで、-wal も無いことを確かめてある)
+    remove_db_files(work)?;
+    remove_db_files_one(&with_suffix(db_path, "-shm"))?;
+    Ok(())
+}
+
+fn remove_db_files_one(p: &Path) -> Result<(), IndexError> {
+    match std::fs::remove_file(p) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(IndexError::Failed(format!(
+            "{} を削除できませんでした(他のプロセスが開いている可能性があります): {e}",
+            p.display()
+        ))),
+    }
+}
+
+fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// DB の WAL を本体にすべて書き戻し、ジャーナルを DELETE にして閉じる(SQLite が -wal を消す)。
+/// 他の接続が使っていて書き戻しきれない・切り替えられないときは Err で、DB と -wal はそのまま残す。
+fn fold_wal(path: &Path) -> Result<(), IndexError> {
+    let fail = |why: String| IndexError::Failed(format!("{} の WAL を書き戻せませんでした({why})。index.db は置き換えていません", path.display()));
+    {
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // 結果は (busy, WAL のページ数, 書き戻したページ数)。busy が 0 でなければ、他の接続のせいで書き戻しきれていない
+        let (busy, log, done): (i64, i64, i64) =
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        if busy != 0 {
+            return Err(fail(format!("他の接続が使用中です: busy={busy} log={log} checkpointed={done}")));
+        }
+        let mode: String = conn.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
+        if !mode.eq_ignore_ascii_case("delete") {
+            return Err(fail(format!("ジャーナルを切り替えられません: journal_mode={mode}")));
+        }
+    }
+    let wal = with_suffix(path, "-wal");
+    if wal.exists() {
+        return Err(fail(format!("{} が残っています", wal.display())));
     }
     Ok(())
 }
@@ -326,6 +413,7 @@ pub fn run_index(cfg: &Config, opts: &IndexOptions, progress_cb: Option<Progress
     // 書いたプロセス(=サーバ自身)が生きているため、状態APIが実行中を返し続ける
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_locked(cfg, opts, &report, &mut summary)))
         .unwrap_or_else(|payload| Err(IndexError::Failed(format!("internal error: {}", panic_message(&*payload)))));
+    let result = if opts.rebuild { finish_rebuild(&cfg.db_path, result) } else { result };
     // 進捗ファイルの書き込みを終えてからロックを解放する
     // (先に解放すると、その間に始まった別の取り込みの進捗を「完了」で上書きしうる)
     let result = match result {
@@ -385,23 +473,33 @@ fn run_locked(
         None => logln!("[index] ffmpeg not found: video thumbnails skipped"),
     }
 
-    if opts.rebuild {
-        rebuild_db(&cfg.db_path)?;
-    }
-    let conn = open_index_db(&cfg.db_path, true)?;
+    // 再構築では作業用の DB に書き、全体が成功してから置き換える(`finish_rebuild`)。途中で失敗しても元の index.db は残る
+    let db_path = if opts.rebuild { rebuild_work_path(&cfg.db_path) } else { cfg.db_path.clone() };
+    let existing = if opts.rebuild { None } else { Some(open_index_db(&db_path, true)?) };
     let tconn = open_thumbs_db(&cfg.thumbs_db_path(), true)?;
     import_legacy_thumbs(&tconn, cfg);
     let mode = if opts.rebuild { "full" } else { opts.mode.as_str() };
 
     report("scanning", Map::new());
     logln!("[index] scanning root={} mode={mode} only_member={:?}", root.display(), opts.only_member);
-    let known: HashSet<String> = {
-        let mut stmt = conn.prepare("SELECT DISTINCT member FROM messages")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        rows.collect::<rusqlite::Result<_>>()?
+    let known: HashSet<String> = match &existing {
+        Some(conn) => {
+            let mut stmt = conn.prepare("SELECT DISTINCT member FROM messages")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        }
+        None => HashSet::new(),
     };
     let (entries, scope) =
-        scan::discover_files(&root, mode, cfg.incremental_months, opts.only_member.as_deref(), &known);
+        scan::discover_files(&root, mode, cfg.incremental_months, opts.only_member.as_deref(), &known)
+            .map_err(IndexError::Failed)?;
+    let conn = match existing {
+        Some(conn) => conn,
+        None => {
+            remove_db_files(&db_path)?; // 前回止まった再構築の作業用 DB
+            open_index_db(&db_path, true)?
+        }
+    };
     summary.total_files_scanned = entries.len() as u64;
     logln!("[index] discovered {} files", entries.len());
 
@@ -442,7 +540,7 @@ fn run_locked(
             // 取り込み中もビューアが WAL 経由で読めるよう 500 件ごとに commit する
             if done.is_multiple_of(500) || done == total {
                 conn.execute_batch("COMMIT")?;
-                checkpoint_if_wal_large(&conn, &cfg.db_path)?;
+                checkpoint_if_wal_large(&conn, &db_path)?;
                 conn.execute_batch("BEGIN IMMEDIATE")?;
             }
         }
@@ -483,6 +581,16 @@ fn run_locked(
             }
         }
     }
+    // 保存フォルダにいなくなったメンバー(フォルダごと消えた・別の保存フォルダに変えた)は、全行を missing にする。
+    // 行は消さない(お気に入り・コメントを残し、フォルダが戻れば次の取り込みで missing=0 に戻る)
+    for member in &scope.absent_members {
+        let n = conn.execute("UPDATE messages SET missing=1 WHERE member=? AND missing=0", [member])? as u64;
+        if n > 0 {
+            logln!("[index] member not found in root, marked missing: {member} ({n})");
+            missing_updates += n;
+            summary.missing_count += n;
+        }
+    }
     conn.execute_batch("COMMIT")?;
     logln!("[index] missing flag updates: {missing_updates}");
 
@@ -500,7 +608,7 @@ fn run_locked(
         let (tx, rx) = std::sync::mpsc::sync_channel::<thumbs::Outcome>(256);
         // 書き込みが失敗したら、残りは作っても保存できないので作らない
         let writer_failed = AtomicBool::new(false);
-        let db_path = &cfg.db_path;
+        let db_path = &db_path;
         let written = std::thread::scope(|s| {
             // thumbs.db に保存できた分だけ、続けて messages.thumb を設定する
             // (index.db の接続はスレッドをまたげないので、書き込みスレッドで開く)

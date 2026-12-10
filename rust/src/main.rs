@@ -140,10 +140,15 @@ fn main() {
     // panic の内容もログ(と、サーバならログファイル)に残す
     std::panic::set_hook(Box::new(|info| logln!("[panic] {info}")));
     let cli = Cli::parse();
-    let cfg = config::load_config(cli.config.as_deref())
+    let mut cfg = config::load_config(cli.config.as_deref())
         .unwrap_or_else(|e| console::fatal_exit(&format!("設定ファイルを読み込めませんでした: {e}")));
     match cli.command {
         Some(Command::Index { full, incremental, rebuild, only_member, no_thumbs }) => {
+            // 前回の初期化が途中で止まっていたら、取り込む前に最後まで行う(root が空になり、取り込みはエラーになる)
+            if let Err(e) = routes::admin::finish_pending_reset(&mut cfg) {
+                logln!("[index] error: {e}");
+                std::process::exit(1);
+            }
             // 矛盾する指定を黙ってどちらかに決めない(clap の conflicts_with だと終了コード2になり、「実行中」と区別できない)
             if incremental && (full || rebuild) {
                 logln!("[index] --incremental は --full / --rebuild と同時に指定できません");
@@ -217,7 +222,7 @@ fn report_port_in_use(port: u16) {
     }
 }
 
-async fn serve(cfg: config::Config) {
+async fn serve(mut cfg: config::Config) {
     let port = cfg.port;
     // 127.0.0.1 のみで待ち受ける(外部公開しない)。二重起動はここで分かるので、DB を開くより先に行う
     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
@@ -232,7 +237,10 @@ async fn serve(cfg: config::Config) {
     // ウィンドウを閉じても後から追えるよう、ログをファイルにも残す
     logging::open_file(&cfg.data_dir.join("server_log.txt"));
 
-    // 前回の初期化で消し損ねた一時ファイル(*.resetting)を片付ける
+    // 前回の初期化が途中で止まっていたら最後まで行い、消し損ねた一時ファイル(*.resetting)を片付ける
+    if let Err(e) = routes::admin::finish_pending_reset(&mut cfg) {
+        console::fatal_exit(&e);
+    }
     routes::admin::cleanup_reset_leftovers(&cfg);
     let db = db::Db::new(cfg.db_path.clone()).unwrap_or_else(|e| fatal("index.db", e));
     let thumbs_db = db::Db::new_thumbs(cfg.thumbs_db_path()).unwrap_or_else(|e| fatal("thumbs.db", e));

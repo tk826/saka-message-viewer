@@ -1352,6 +1352,24 @@ body {
   justify-content: flex-end;
 }
 
+/* 保存先を別のフォルダに変えるときの選択(引き継ぐ/初期化して切り替える) */
+.settings-choice {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--panel-border);
+  border-radius: 6px;
+}
+
+.settings-choice .settings-desc {
+  color: var(--text);
+  white-space: pre-line;
+}
+
+.settings-choice .settings-actions {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .settings-label-spaced {
   margin-top: 14px;
 }
@@ -1610,6 +1628,14 @@ body {
           <label for="settingsRootInput" class="settings-label">保存先フォルダ（絶対パス）</label>
           <input type="text" id="settingsRootInput" placeholder="例: C:\hinatazaka_messages">
           <div id="settingsError" class="settings-error hidden"></div>
+          <div id="settingsRootChoice" class="settings-choice hidden">
+            <p id="settingsRootChoiceText" class="settings-desc"></p>
+            <div class="settings-actions">
+              <button id="settingsChoiceCancelBtn" class="btn btn-ghost">やめる</button>
+              <button id="settingsReplaceBtn" class="btn btn-danger">初期化して切り替える</button>
+              <button id="settingsRelocateBtn" class="btn">引き継ぐ</button>
+            </div>
+          </div>
           <div class="settings-actions">
             <button id="settingsSaveBtn" class="btn">保存して取り込み開始</button>
           </div>
