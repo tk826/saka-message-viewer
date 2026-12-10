@@ -1113,6 +1113,72 @@ fn cli_rebuild_fails_when_old_wal_cannot_be_folded() {
     let _ = std::fs::remove_dir_all(&sandbox);
 }
 
+/// index.db の WAL を本体に書き戻してジャーナルを DELETE にする(-wal が無い状態にする)。
+fn fold_index_db(data: &Path) {
+    let c = rusqlite::Connection::open(data.join("index.db")).unwrap();
+    let mode: String = c.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0)).unwrap();
+    assert_eq!(mode, "delete");
+    drop(c);
+    assert!(!data.join("index.db-wal").exists());
+}
+
+/// 元の index.db が壊れていても(SQLite の形式でない)、-wal が無ければ `--rebuild` で作り直せる。
+#[test]
+fn cli_rebuild_recovers_corrupt_index() {
+    let srv = Server::indexed();
+    let data = srv.data_dir();
+    let sandbox = srv.stop_keep();
+    fold_index_db(&data);
+    std::fs::write(data.join("index.db"), b"not a database").unwrap();
+    let (code, out) = run_cli(&sandbox, &["index", "--rebuild", "--no-thumbs"]);
+    assert_eq!(code, 0, "{out}");
+    let ids = index_db_ids(&data);
+    assert!(ids.contains(&1), "{ids:?}");
+    let _ = std::fs::remove_dir_all(&sandbox);
+}
+
+/// 元の index.db が壊れていて、中身のある -wal が残っているときは、書き戻せないので置き換えない(ファイルはそのまま)。
+#[test]
+fn cli_rebuild_keeps_corrupt_index_with_wal() {
+    let srv = Server::indexed();
+    let data = srv.data_dir();
+    let sandbox = srv.stop_keep();
+    fold_index_db(&data);
+    std::fs::write(data.join("index.db"), b"not a database").unwrap();
+    std::fs::write(data.join("index.db-wal"), b"some frames").unwrap();
+    let (code, out) = run_cli(&sandbox, &["index", "--rebuild", "--no-thumbs"]);
+    assert_eq!(code, 1, "{out}");
+    assert_eq!(std::fs::read(data.join("index.db")).unwrap(), b"not a database");
+    assert_eq!(std::fs::read(data.join("index.db-wal")).unwrap(), b"some frames");
+    assert!(!data.join("index.db.rebuilding").exists());
+    let _ = std::fs::remove_dir_all(&sandbox);
+}
+
+/// 置き換えた後の後片付け(残った -shm の削除)に失敗しても、再構築は成功として終わる(警告は出す)。
+#[cfg(windows)]
+#[test]
+fn cli_rebuild_succeeds_when_cleanup_fails() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let srv = Server::indexed();
+    let data = srv.data_dir();
+    let root = srv.root.clone();
+    let sandbox = srv.stop_keep();
+    fold_index_db(&data);
+    std::fs::write(root.join("member_a/2026/202608/10_0_20260811000000.txt"), "再構築で増える").unwrap();
+    let shm = data.join("index.db-shm");
+    std::fs::write(&shm, b"stale").unwrap();
+    // 読み書きは共有し、削除は許さない
+    let held = std::fs::OpenOptions::new().read(true).write(true).share_mode(1 | 2).open(&shm).unwrap();
+    let (code, out) = run_cli(&sandbox, &["index", "--rebuild", "--no-thumbs"]);
+    drop(held);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("再構築は完了しましたが"), "{out}");
+    assert!(!out.contains("元の index.db はそのまま"), "{out}");
+    let ids = index_db_ids(&data);
+    assert!(ids.contains(&10), "{ids:?}");
+    let _ = std::fs::remove_dir_all(&sandbox);
+}
+
 #[test]
 fn reset_then_reindex() {
     let srv = Server::indexed();

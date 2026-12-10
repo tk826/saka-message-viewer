@@ -305,14 +305,16 @@ fn finish_rebuild(db_path: &Path, result: Result<(), IndexError>) -> Result<(), 
 
 /// 作業用の DB(`work`)で `db_path` を置き換える。失敗しても `db_path` のコミット済みの内容はすべて読める状態で残る。
 fn replace_with_rebuilt(work: &Path, db_path: &Path) -> Result<(), IndexError> {
-    // 作業用の DB と元の DB の両方で、WAL を本体に書き戻してから閉じる。
-    // - 作業用: -wal を残したまま名前を変えると、書いた内容の一部を失う
-    // - 元: コミット済みで本体に書き戻されていない変更が -wal に残っていることがある(取り込み中の強制終了など)。
-    //   -wal をファイル操作で消すと、置き換えに失敗したときにその変更が失われる。置き換えに成功したときに
-    //   元の WAL が新しい DB に適用されることも防ぐ
+    // 作業用の DB の WAL を本体に書き戻して閉じる(-wal を残したまま名前を変えると、書いた内容の一部を失う)。
     // -wal は SQLite 自身に片付けさせる(ジャーナルを DELETE に切り替えて閉じる)。書き戻せなければ置き換えない
     fold_wal(work)?;
-    if db_path.exists() {
+    // 元の DB: コミット済みで本体に書き戻されていない変更が -wal に残っていることがある(取り込み中の強制終了など)。
+    // -wal をファイル操作で消すと、置き換えに失敗したときにその変更が失われ、置き換えに成功しても元の WAL が
+    // 新しい DB に適用されうる。そこで中身のある -wal があるときだけ、SQLite で書き戻す(書き戻せなければ置き換えない)。
+    // -wal が無い(または空の)ときは失うものが無いので、元の DB を開かずに置き換える(元の DB が壊れていても作り直せる)
+    if old_wal_has_frames(db_path)? {
+        // 本体が SQLite の形式でなければ、開かずに断る(壊れた DB を SQLite で開くと、-wal を片付けられてしまうことがある)
+        ensure_sqlite_header(db_path)?;
         fold_wal(db_path)?;
     }
     std::fs::rename(work, db_path).map_err(|e| {
@@ -321,10 +323,53 @@ fn replace_with_rebuilt(work: &Path, db_path: &Path) -> Result<(), IndexError> {
             db_path.display()
         ))
     })?;
-    // 作業用・元の -shm などが残っていれば消す(どちらも WAL は書き戻し済みで、-wal も無いことを確かめてある)
-    remove_db_files(work)?;
-    remove_db_files_one(&with_suffix(db_path, "-shm"))?;
+    // ここで置き換えは済んでいる。以降の後片付けは失敗しても警告だけにする(失敗を返すと「元のまま」と食い違う)。
+    // 作業用の付随ファイルと、元の -shm・空の -wal が残っていれば消す。元の -wal は置き換えの前に無いか空だった
+    // (中身があれば書き戻して消えている)。空でなくなっていれば置き換えた DB のものなので触らない
+    let mut leftovers = vec![with_suffix(work, "-wal"), with_suffix(work, "-shm"), with_suffix(db_path, "-shm")];
+    let wal = with_suffix(db_path, "-wal");
+    if std::fs::metadata(&wal).is_ok_and(|m| m.len() == 0) {
+        leftovers.push(wal);
+    }
+    for p in &leftovers {
+        if let Err(e) = remove_db_files_one(p) {
+            logln!("[index] warning: 再構築は完了しましたが、残ったファイルを削除できませんでした: {e}");
+        }
+    }
     Ok(())
+}
+
+/// DB の本体が SQLite の形式か(先頭が `SQLite format 3\0`)。空のファイルは可(WAL の DB は、書き戻す前は本体が空のことがある)。
+fn ensure_sqlite_header(db_path: &Path) -> Result<(), IndexError> {
+    use std::io::Read;
+    let fail = |why: String| {
+        IndexError::Failed(format!(
+            "{} は壊れていて、-wal の中身を書き戻せません。index.db は置き換えていません(-wal を残したまま作り直すには、両方を別の場所に移してから --rebuild してください): {why}",
+            db_path.display()
+        ))
+    };
+    let mut head = Vec::with_capacity(16);
+    std::fs::File::open(db_path)
+        .and_then(|f| f.take(16).read_to_end(&mut head))
+        .map_err(|e| fail(e.to_string()))?;
+    if head.is_empty() || head == b"SQLite format 3\0" {
+        Ok(())
+    } else {
+        Err(fail("SQLite のデータベースではありません".into()))
+    }
+}
+
+/// 元の DB の -wal に中身があるか。無い・空なら false。あるかどうかを確かめられなければ Err(置き換えない)。
+fn old_wal_has_frames(db_path: &Path) -> Result<bool, IndexError> {
+    let wal = with_suffix(db_path, "-wal");
+    match std::fs::symlink_metadata(&wal) {
+        Ok(m) => Ok(m.len() > 0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(IndexError::Failed(format!(
+            "{} を確かめられませんでした。index.db は置き換えていません: {e}",
+            wal.display()
+        ))),
+    }
 }
 
 fn remove_db_files_one(p: &Path) -> Result<(), IndexError> {
