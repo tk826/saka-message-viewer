@@ -144,7 +144,8 @@ export const Reindex = {
       // 取り込み中でも、ユーザーが最新メッセージ位置を見ている場合は
       // 随時反映する(indexer側がこまめにcommit+checkpointするようになったため、
       // 完了を待たずに新着が読めるようになった分、体感速度を上げる)。
-      Timeline.refreshIfAtBottom().catch((e) => console.error(e));
+      // 過去ログを見ている場合は位置を動かさず、新着の有無だけ確かめる。
+      Timeline.refreshForIngest().catch((e) => console.error(e));
       // 取り込み中は継続してサイドバーも更新する(新規メンバーの追加・件数の
       // 増加を随時反映するため)。silent指定により、内容に変化が無ければ
       // render()自体はスキップされるのでちらつきは起きない。
@@ -178,11 +179,13 @@ export const Reindex = {
     } else {
       this.hideBar();
       toast("更新が完了しました");
-      // メンバー一覧・現在のタイムライン・メディア一覧を再読み込み (新しいデータが入っているため)
+      // メンバー一覧・メディア一覧は再読み込みする (新しいデータが入っているため)。
+      // タイムラインは読み直さない(読み直すと過去ログを読んでいても最新へ移動してしまう)。
+      // 最新を表示中なら新着を末尾に足し、そうでなければ位置を保って新着の有無だけ確かめる
       GalleryPanel.invalidate();
       Sidebar.load().then(() => {
         if (Sidebar.selectedMember) {
-          return Timeline.loadInitial(Sidebar.selectedMember, null);
+          return Timeline.refreshForIngest({ final: true });
         }
       }).catch((e) => console.error(e));
     }

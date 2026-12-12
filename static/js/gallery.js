@@ -22,6 +22,9 @@ export const GalleryPanel = {
   _gen: 0,
   // 今の一覧がどのメンバーのものか。タブに戻ったとき同じなら読み直さずにスクロール位置ごと残す
   _loadedMember: null,
+  // 一覧に出しているメディア(表示順)。拡大表示で前後へ移動するときに使う
+  items: [],
+  _loadMoreP: null, // 読み込み中の続きの Promise(拡大表示から続きを待つため)
 
   init() {
     MainTabs.onActivate("gallery", () => this.activate());
@@ -75,9 +78,13 @@ export const GalleryPanel = {
   async reload() {
     const gen = ++this._gen;
     this.loading = false; // 前の世代の追加読み込みは、届いても捨てる
-    this.hasMore = true;
+    // 最初のページが届くまでは続きを読まない(fetchPage が応答の has_more で設定する)。
+    // true のままだと、下の scrollTop = 0 のスクロールで loadMore が走り、カーソル無しで
+    // 先頭のページをもう一度取って同じメディアが二重に並ぶ
+    this.hasMore = false;
     this.oldestTs = null;
     this.oldestId = null;
+    this.items = [];
     this._loadedMember = Sidebar.selectedMember;
     const grid = qs("#galleryGrid");
     qs("#galleryLoadSentinel").classList.add("hidden");
@@ -122,6 +129,7 @@ export const GalleryPanel = {
     if (gen !== this._gen) return null;
     const items = data.items || [];
     this.hasMore = !!data.has_more;
+    this.items.push(...items);
     if (items.length > 0) {
       this.oldestTs = items[items.length - 1].ts;
       this.oldestId = items[items.length - 1].msg_id;
@@ -129,8 +137,15 @@ export const GalleryPanel = {
     return items;
   },
 
-  async loadMore() {
-    if (this.loading || !this.hasMore) return;
+  // 読み込み中に呼ばれたら、その読み込みが終わるのを待つ
+  loadMore() {
+    if (this.loading) return this._loadMoreP || Promise.resolve();
+    if (!this.hasMore) return Promise.resolve();
+    this._loadMoreP = this._loadMore();
+    return this._loadMoreP;
+  },
+
+  async _loadMore() {
     const gen = this._gen;
     this.loading = true;
     const sentinel = qs("#galleryLoadSentinel");
@@ -161,6 +176,8 @@ export const GalleryPanel = {
 
   buildItem(msg) {
     const cell = ce("div", "gallery-item");
+    cell.dataset.member = msg.member;
+    cell.dataset.msgId = String(msg.msg_id);
     const media = ce("div", "gallery-item-media");
 
     // サムネイルが無い(動画/音声はindexerがサムネを作らない)場合、<img>にmedia_urlをそのまま
@@ -220,12 +237,13 @@ export const GalleryPanel = {
     }
     cell.appendChild(meta);
 
-    // クリック挙動: 画像はライトボックスで開く。動画/音声・ライトボックス非対応時は
-    // タイムラインへジャンプする。どの場合も右下の小さな「→」ボタンから
+    // クリック挙動: 画像・動画は拡大表示で開き、一覧の並び(絞り込みもそのまま)で前後へ移動できる。
+    // 音声は拡大表示しないのでタイムラインへジャンプする。どの場合も右下の小さな「→」ボタンから
     // 必ずタイムラインへジャンプできるようにしておく。
+    const viewable = (msg.kind === "image" || msg.kind === "video") && !!msg.media_url;
     cell.addEventListener("click", async () => {
-      if (msg.kind === "image") {
-        openLightbox(msg);
+      if (viewable) {
+        openLightbox(msg, null, this._lightboxNav());
       } else {
         if (isDevMode()) {
           console.info("[GalleryPanel] clicked item", { msg_id: msg.msg_id, ts: msg.ts, kind: msg.kind, member: msg.member });
@@ -234,8 +252,31 @@ export const GalleryPanel = {
         App.jumpToMessage(msg.member, msg.ts, msg.msg_id);
       }
     });
-    makeKeyboardClickable(cell, `${formatLastTs(msg.ts)} ${formatTime(msg.ts)} の${msg.kind === "image" ? "画像を拡大表示" : "メッセージへ移動"}`);
+    makeKeyboardClickable(cell, `${formatLastTs(msg.ts)} ${formatTime(msg.ts)} の${viewable ? (msg.kind === "image" ? "画像" : "動画") + "を拡大表示" : "メッセージへ移動"}`);
 
     return cell;
+  },
+
+  _cellOf(msg) {
+    if (!msg) return null;
+    return qs("#galleryGrid").querySelector(`.gallery-item[data-msg-id="${CSS.escape(String(msg.msg_id))}"][data-member="${CSS.escape(msg.member)}"]`);
+  },
+
+  // 拡大表示から一覧の前後へ移動するための窓口(lightbox.js の openLightbox の nav)
+  _lightboxNav() {
+    const gen = this._gen;
+    return {
+      // 開いたあとに一覧を読み直したら(取り込みの完了など)、前後の移動はやめる
+      list: () => (gen === this._gen ? this.items : []),
+      hasMore: () => gen === this._gen && this.hasMore,
+      loadMore: () => (gen === this._gen ? this.loadMore() : Promise.resolve()),
+      onJump: async (msg) => {
+        const { App } = await import("./app.js");
+        App.jumpToMessage(msg.member, msg.ts, msg.msg_id);
+      },
+      // 表示中のメディアを一覧でも見える位置へ(閉じたときにその場所から続けられるように)
+      onShow: (msg) => this._cellOf(msg)?.scrollIntoView({ block: "nearest" }),
+      onClose: (msg) => this._cellOf(msg)?.focus({ preventScroll: true }),
+    };
   },
 };

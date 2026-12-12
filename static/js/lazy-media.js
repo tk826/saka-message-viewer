@@ -43,6 +43,8 @@ export const LazyMedia = {
       source.src = src;
       source.type = el.getAttribute("data-type") || "video/mp4";
       el.appendChild(source);
+      // メタデータが読めると動画の大きさが poster から実寸に変わるので、末尾表示中は追従させる
+      el.addEventListener("loadedmetadata", () => Timeline.stickToBottomIfNeeded(), { once: true });
       // preload="none"のままsourceを追加しただけでは、ブラウザが自動的に
       // メタデータ取得を始めないことがある(再生ボタンを押すまで
       // loadedmetadataが発火せず、それまでposterのサイズのまま表示され

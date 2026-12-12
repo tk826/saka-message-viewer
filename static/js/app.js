@@ -16,7 +16,7 @@ import { GalleryPanel } from "./gallery.js";
 import { Settings } from "./settings.js";
 import { Reindex } from "./reindex.js";
 import { Favorites } from "./favorites.js";
-import { closeLightbox } from "./lightbox.js";
+import { closeLightbox, initLightbox } from "./lightbox.js";
 import { MainTabs } from "./main-tabs.js";
 
 export const App = {
@@ -34,12 +34,12 @@ export const App = {
     Reindex.init();
     Sidebar.init();
 
-    qs("#lightboxClose").addEventListener("click", closeLightbox);
-    qs("#lightbox").addEventListener("click", (e) => {
-      if (e.target.id === "lightbox") closeLightbox();
-    });
+    initLightbox();
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
+        // 狭いウィンドウで開いたメンバー一覧を閉じる
+        Sidebar.closeDrawer({ restoreFocus: true });
+        Search.closeFilter({ restoreFocus: true });
         closeLightbox();
         CalendarPanel.close();
         Settings.closeByEscape();

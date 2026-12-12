@@ -326,7 +326,7 @@ export const Settings = {
       // 削除したメンバーを表示中だった場合はタイムラインを未選択状態に戻す。
       // 一覧の再読み込みを待つ間に別のメンバーが選ばれていたら、そちらの表示は消さない
       if (Sidebar.selectedMember === member) {
-        Sidebar.selectedMember = null;
+        Sidebar.setSelected(null); // 狭いウィンドウの「メンバーを選択」ボタンの表示も戻す
         Timeline.clear();
       }
     } catch (e) {

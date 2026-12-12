@@ -228,6 +228,86 @@ body {
 
 .range-sep { color: var(--text-faint); font-size: 0.75rem; }
 
+/* 検索の「絞り込み」(期間)。ボタンの下に小窓を開く */
+#searchFilterWrap { position: relative; }
+
+.search-filter-btn {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--input-border);
+  background: var(--input-bg);
+  color: var(--text-sub);
+  font-family: inherit;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+.search-filter-btn:hover { background: var(--hover); }
+/* 期間を指定中 */
+.search-filter-btn.active {
+  border-color: var(--accent);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.search-filter-panel {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  min-width: 280px;
+  background: var(--panel-bg);
+  border: 1px solid var(--panel-border);
+  border-radius: 10px;
+  box-shadow: 0 6px 20px rgba(0,0,0,0.25);
+}
+.search-filter-title {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-sub);
+}
+.search-filter-range {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.search-filter-error {
+  font-size: 0.75rem;
+  color: var(--danger);
+}
+.search-filter-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* 検索結果の上に出す、その結果を出した検索の条件 */
+.search-conditions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  padding: 8px max(12px, calc((100% - 820px) / 2));
+  border-bottom: 1px solid var(--panel-border);
+  background: var(--panel-bg);
+  font-size: 0.8125rem;
+  color: var(--text-sub);
+  flex-shrink: 0;
+}
+.search-conditions .sc-query {
+  color: var(--text);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.search-conditions .sc-sep { color: var(--text-faint); }
+
 #headerActions {
   display: flex;
   align-items: center;
@@ -343,10 +423,24 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 6px;
   padding: 6px 10px;
   background: var(--sidebar-bg);
   border-bottom: 1px solid var(--sidebar-border);
+}
+
+/* メンバー名の絞り込み。ツールバーの2段目に全幅で置く */
+#memberFilterInput {
+  flex: 1 1 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--input-border);
+  background: var(--input-bg);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 0.75rem;
 }
 
 #sidebarHiddenCount {
@@ -494,17 +588,26 @@ body {
 }
 
 /* ---------------- メイン領域のタブ (メッセージ / 検索結果 / メディア / お気に入り) ---------------- */
+/* タブ列。狭いウィンドウでは左端にメンバー一覧を開くボタンが並ぶ */
+#mainTabsRow {
+  display: flex;
+  align-items: stretch;
+  background: var(--panel-bg);
+  border-bottom: 1px solid var(--panel-border);
+  flex-shrink: 0;
+}
+
 #mainTabs {
+  flex: 1;
+  min-width: 0;
   display: flex;
   gap: 2px;
   padding: 0 12px;
   background: var(--panel-bg);
-  border-bottom: 1px solid var(--panel-border);
   /* 画面が狭くてタブが収まらないときは、折り返さずに横へスクロールする */
   overflow-x: auto;
   scrollbar-width: thin;
   scrollbar-color: var(--scrollbar) transparent;
-  flex-shrink: 0;
 }
 
 .main-tab {
@@ -844,6 +947,21 @@ body {
   border: none;
   padding: 0;
   font-family: inherit;
+}
+
+/* 新着があるときは「新着あり ↓」の文字が入るので、丸から横長に広げる */
+#scrollBottomBtn.has-newer {
+  width: auto;
+  padding: 0 14px;
+  border-radius: 19px;
+  font-size: 0.875rem;
+  white-space: nowrap;
+}
+
+/* 最新ページを取得中 */
+#scrollBottomBtn[aria-busy="true"] {
+  opacity: 0.7;
+  cursor: progress;
 }
 
 /* キーボードで操作できるようにした div など(role="button")のフォーカス表示 */
@@ -1288,10 +1406,46 @@ body {
   font-size: 1.75rem;
 }
 
+/* 下の操作バーと重ならないよう、高さは 80vh まで(lightbox.js の動画の高さ計算と合わせる) */
 #lightboxContent img, #lightboxContent video {
   max-width: 92vw;
-  max-height: 90vh;
+  max-height: 80vh;
   display: block;
+}
+
+/* 拡大表示の下の操作バー: 前へ・投稿日時・位置・メッセージへ・次へ */
+#lightboxBar {
+  position: absolute;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: calc(100vw - 24px);
+  padding: 6px 8px;
+  border-radius: 10px;
+  background: rgba(0,0,0,0.55);
+  color: #fff;
+  font-size: 0.8125rem;
+  white-space: nowrap;
+}
+#lightboxCounter { color: rgba(255,255,255,0.7); }
+.lightbox-nav-btn {
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid rgba(255,255,255,0.35);
+  background: transparent;
+  color: #fff;
+  font-family: inherit;
+  font-size: 0.8125rem;
+  cursor: pointer;
+}
+.lightbox-nav-btn:hover:not(:disabled) { background: rgba(255,255,255,0.15); }
+.lightbox-nav-btn:disabled { opacity: 0.35; cursor: default; }
+#lightbox button:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 2px;
 }
 
 /* ---------------- Settings modal ---------------- */
@@ -1483,9 +1637,77 @@ body {
 }
 #toast.error { background: var(--danger); }
 
+/* ---------------- 狭いウィンドウでのメンバー一覧 ---------------- */
+/* 広いウィンドウでは使わない */
+#memberToggleBtn,
+#sidebarBackdrop,
+.narrow-only { display: none; }
+
+#memberToggleBtn {
+  align-items: center;
+  gap: 4px;
+  max-width: 40%;
+  padding: 0 10px 0 12px;
+  border: none;
+  border-right: 1px solid var(--panel-border);
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+#memberToggleBtn:hover { background: var(--hover); }
+#memberToggleBtn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+#memberToggleName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.member-toggle-caret {
+  color: var(--text-sub);
+  font-size: 0.75rem;
+  transition: transform 0.2s ease;
+}
+#memberToggleBtn[aria-expanded="true"] .member-toggle-caret { transform: rotate(180deg); }
+
 /* ---------------- Responsive ---------------- */
 @media (max-width: 760px) {
   #appTitle { display: none; }
+  /* メンバー一覧は折りたたみ、本文に幅を割く。開いたときは本文の上に重ねて表示する */
+  #memberToggleBtn { display: flex; }
+  .wide-only { display: none; }
+  .narrow-only { display: block; }
+  #sidebar {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 30;
+    width: min(300px, 85vw);
+    transform: translateX(-100%);
+    visibility: hidden; /* 閉じている間は Tab で一覧に移らないようにする */
+    /* 閉じるときは滑り終えてから隠す */
+    transition: transform 0.2s ease, visibility 0s linear 0.2s;
+    box-shadow: 4px 0 16px rgba(0,0,0,0.3);
+  }
+  #body.sidebar-open #sidebar {
+    transform: none;
+    visibility: visible;
+    /* 開くときはすぐに見える状態にする(開いた直後にメンバーへフォーカスを移せるように) */
+    transition: transform 0.2s ease, visibility 0s;
+  }
+  #body.sidebar-open #sidebarBackdrop {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: 29;
+    background: rgba(0,0,0,0.4);
+  }
   /* 横に並べるだけの余白が無いため、コメント欄をバブル列の下に回り込ませる */
   .msg-row { flex-direction: column; max-width: 88%; }
   .msg-row-main { max-width: 100%; }
@@ -1508,9 +1730,23 @@ body {
         <input type="checkbox" id="searchScopeAll">
         <span>全メンバー</span>
       </label>
-      <input type="date" id="searchFrom" title="開始日">
-      <span class="range-sep">〜</span>
-      <input type="date" id="searchTo" title="終了日">
+      <!-- 期間の指定は「絞り込み」にまとめる。指定中はボタンに期間を出す -->
+      <div id="searchFilterWrap">
+        <button type="button" id="searchFilterBtn" class="search-filter-btn" aria-expanded="false" aria-controls="searchFilterPanel" title="期間で絞り込む">絞り込み</button>
+        <div id="searchFilterPanel" class="search-filter-panel hidden" role="group" aria-label="検索の絞り込み">
+          <div class="search-filter-title">期間</div>
+          <div class="search-filter-range">
+            <input type="date" id="searchFrom" title="開始日" aria-label="開始日">
+            <span class="range-sep">〜</span>
+            <input type="date" id="searchTo" title="終了日" aria-label="終了日">
+          </div>
+          <div id="searchFilterError" class="search-filter-error hidden" role="alert"></div>
+          <div class="search-filter-actions">
+            <button type="button" id="searchFilterClear" class="btn btn-ghost">クリア</button>
+            <button type="button" id="searchFilterApply" class="btn">この条件で検索</button>
+          </div>
+        </div>
+      </div>
       <button id="searchBtn" class="btn">検索</button>
     </div>
 
@@ -1537,6 +1773,7 @@ body {
       <div id="sidebarToolbar">
         <span id="sidebarHiddenCount" class="hidden"></span>
         <button id="memberEditBtn" class="sidebar-edit-btn" title="表示するメンバーを選ぶ">表示設定</button>
+        <input type="search" id="memberFilterInput" placeholder="メンバー名で絞り込み" aria-label="メンバー名で絞り込む" aria-controls="memberList" autocomplete="off">
       </div>
       <div id="memberListWrap">
         <div id="memberListLoading" class="hint">読み込み中...</div>
@@ -1544,18 +1781,27 @@ body {
       </div>
     </aside>
 
+    <div id="sidebarBackdrop"></div>
+
     <main id="main">
+      <div id="mainTabsRow">
+      <!-- 狭いウィンドウでだけ表示する。選択中のメンバー名を出し、押すとメンバー一覧を開く -->
+      <button type="button" id="memberToggleBtn" aria-controls="sidebar" aria-expanded="false" title="メンバー一覧を開く">
+        <span id="memberToggleName">メンバーを選択</span><span class="member-toggle-caret" aria-hidden="true">&#9662;</span>
+      </button>
       <div id="mainTabs" role="tablist" aria-label="表示の切り替え">
         <button type="button" class="main-tab active" role="tab" id="mainTab-timeline" data-view="timeline" aria-controls="timelineWrap" aria-selected="true">メッセージ</button>
         <button type="button" class="main-tab" role="tab" id="mainTab-search" data-view="search" aria-controls="searchView" aria-selected="false" tabindex="-1">検索結果</button>
         <button type="button" class="main-tab" role="tab" id="mainTab-gallery" data-view="gallery" aria-controls="galleryView" aria-selected="false" tabindex="-1">メディア</button>
         <button type="button" class="main-tab" role="tab" id="mainTab-favorites" data-view="favorites" aria-controls="favoritesView" aria-selected="false" tabindex="-1">お気に入り</button>
       </div>
+      </div>
 
       <div id="mainViews">
         <div id="timelineWrap" class="main-view active" role="tabpanel" aria-labelledby="mainTab-timeline">
           <div id="emptyState" class="empty-state">
-            <p>左のメンバー一覧から会話を選択してください。</p>
+            <p class="wide-only">左のメンバー一覧から会話を選択してください。</p>
+            <p class="narrow-only">上の「メンバーを選択」から会話を選択してください。</p>
           </div>
           <div id="stickyDateSep" class="hidden"></div>
           <div id="timeline" class="hidden"></div>
@@ -1563,6 +1809,8 @@ body {
         </div>
 
         <div id="searchView" class="main-view" role="tabpanel" aria-labelledby="mainTab-search" inert>
+          <!-- 表示中の結果を出した検索の条件(検索語・対象・期間) -->
+          <div id="searchConditions" class="search-conditions hidden"></div>
           <div id="searchResultBody" class="main-view-body list-view">
             <div class="hint">上の検索バーで検索すると、ここに結果が表示されます。</div>
           </div>
@@ -1605,9 +1853,17 @@ body {
     </main>
   </div>
 
-  <div id="lightbox" class="hidden">
-    <button id="lightboxClose" class="icon-btn">&times;</button>
+  <div id="lightbox" class="hidden" role="dialog" aria-modal="true" aria-label="拡大表示">
+    <button id="lightboxClose" class="icon-btn" aria-label="閉じる" title="閉じる (Esc)">&times;</button>
     <div id="lightboxContent"></div>
+    <!-- 前へ・次へ・位置・メッセージへ はギャラリーから開いたときだけ出す -->
+    <div id="lightboxBar">
+      <button type="button" id="lightboxPrev" class="lightbox-nav-btn hidden" title="前へ (←)">&#8249; 前へ</button>
+      <span id="lightboxTime"></span>
+      <span id="lightboxCounter" class="hidden"></span>
+      <button type="button" id="lightboxJump" class="lightbox-nav-btn hidden">メッセージへ</button>
+      <button type="button" id="lightboxNext" class="lightbox-nav-btn hidden" title="次へ (→)">次へ &#8250;</button>
+    </div>
   </div>
 
   <div id="settingsModal" class="hidden">

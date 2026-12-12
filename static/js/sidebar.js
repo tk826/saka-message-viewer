@@ -2,7 +2,7 @@
 /* ==========================================================================
    サイドバー (メンバー一覧)
    ========================================================================== */
-import { qs, ce, fetchJson, toast, isDevMode, formatLastTs, makeKeyboardClickable } from "./utils.js";
+import { qs, ce, fetchJson, toast, isDevMode, formatLastTs, makeKeyboardClickable, isImeComposing } from "./utils.js";
 
 const KANJI_DIGITS = { "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10 };
 
@@ -16,6 +16,31 @@ export function extractGeneration(groupName) {
   return null;
 }
 
+// メンバー名の絞り込み用に文字列をそろえる。全角・半角(NFKC)、大文字・小文字、
+// カタカナ・ひらがなの違いと空白を無視する
+export function normalizeForFilter(s) {
+  return (s || "")
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/\s+/g, "")
+    .replace(/[ァ-ヶ]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x60));
+}
+
+const OTHER_GROUP = "その他";
+
+// グループの並び: 「その他」は最後、"◯期生"を含む場合は期生番号の昇順、それ以外は文字列比較
+function compareGroups(a, b) {
+  if (a === b) return 0; // 絞り込みではメンバーごとに比べるので、同じグループどうしも来る
+  if (a === OTHER_GROUP) return 1;
+  if (b === OTHER_GROUP) return -1;
+  const genA = extractGeneration(a);
+  const genB = extractGeneration(b);
+  if (genA !== null && genB !== null) return genA - genB;
+  if (genA !== null) return -1;
+  if (genB !== null) return 1;
+  return a.localeCompare(b, "ja");
+}
+
 export const Sidebar = {
   threads: [],
   selectedMember: null,
@@ -25,9 +50,17 @@ export const Sidebar = {
   _dragMember: null,        // ドラッグ中のメンバー名
   _dropped: false,          // 一覧内でdropされたか(falseのままdragendならキャンセル)
   _renderPending: false,    // ドラッグ中に届いた一覧の更新(ドラッグが終わってから描き直す)
+  filterText: "",           // メンバー名の絞り込み(空なら絞り込まない)
+
+  // 狭いウィンドウでの折りたたみ。CSS の @media (max-width: 760px) と合わせる
+  NARROW_QUERY: "(max-width: 760px)",
+  drawerOpen: false,
+  _narrowMql: null,
 
   init() {
     qs("#memberEditBtn").addEventListener("click", () => this.toggleEditMode());
+    this._initDrawer();
+    this._initFilter();
 
     // 一覧のどこで離しても「確定」として扱う。行の上でしかdropを受け付けないと、
     // ドラッグ中の行自身(移動済みでカーソルの真下にある)や行間で離したときに
@@ -167,26 +200,21 @@ export const Sidebar = {
 
     this.renderHiddenCount();
 
+    if (this.filterText) {
+      this._renderFiltered(el, visibleThreads);
+      return;
+    }
+
     const groups = new Map(); // groupName -> [thread]
-    const OTHER = "その他";
     for (const t of visibleThreads) {
-      const g = t.group || OTHER;
+      const g = t.group || OTHER_GROUP;
       if (!groups.has(g)) groups.set(g, []);
       groups.get(g).push(t);
     }
 
     // グループ名でソート(「その他」は最後)、"◯期生"を含む場合は期生番号の昇順、
     // それ以外は文字列比較にフォールバックする。
-    const groupNames = Array.from(groups.keys()).sort((a, b) => {
-      if (a === OTHER) return 1;
-      if (b === OTHER) return -1;
-      const genA = extractGeneration(a);
-      const genB = extractGeneration(b);
-      if (genA !== null && genB !== null) return genA - genB;
-      if (genA !== null) return -1;
-      if (genB !== null) return 1;
-      return a.localeCompare(b, "ja");
-    });
+    const groupNames = Array.from(groups.keys()).sort(compareGroups);
 
     for (const g of groupNames) {
       const heading = ce("div", "group-heading");
@@ -211,6 +239,71 @@ export const Sidebar = {
       hint.textContent = this.threads.length === 0
         ? "メンバーがいません（インデックス未実行、または実行中）"
         : "表示中のメンバーがいません（「表示設定」から戻せます）";
+      el.appendChild(hint);
+    }
+  },
+
+  // --- メンバー名の絞り込み -------------------------------------------------
+  // 名前の一部で、グループや期をまたいで候補を絞る。絞り込み中は見出しを出さず一列に並べ、
+  // 空にすると設定済みの並び順(グループ別)に戻る
+  _initFilter() {
+    const input = qs("#memberFilterInput");
+    input.addEventListener("input", () => this.setFilter(input.value));
+    input.addEventListener("keydown", (e) => {
+      if (isImeComposing(e)) return; // 日本語入力の変換中のキーは入力欄に任せる
+      if (e.key === "Escape" && input.value) {
+        // 入力があれば消すだけにする(狭いウィンドウの一覧を閉じる Esc とは分ける)
+        e.stopPropagation();
+        input.value = "";
+        this.setFilter("");
+      } else if (e.key === "Enter") {
+        // 先頭の候補を選ぶ
+        const first = qs("#memberList .member-item");
+        if (this.filterText && first) {
+          e.preventDefault();
+          first.click();
+        }
+      } else if (e.key === "ArrowDown") {
+        const first = qs("#memberList .member-item");
+        if (first) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    });
+  },
+
+  setFilter(text) {
+    const next = normalizeForFilter(text);
+    if (next === this.filterText) return;
+    this.filterText = next;
+    this.render();
+    qs("#sidebar").scrollTop = 0;
+  },
+
+  _renderFiltered(el, threads) {
+    const q = this.filterText;
+    // 名前の先頭が一致するものを前に、その中は設定済みの並び(グループ順 → 並び順 → 名前)
+    const matched = threads
+      .map((t) => ({ t, pos: normalizeForFilter(t.member).indexOf(q) }))
+      .filter((x) => x.pos >= 0)
+      .sort((a, b) => {
+        const pa = a.pos === 0 ? 0 : 1, pb = b.pos === 0 ? 0 : 1;
+        if (pa !== pb) return pa - pb;
+        const g = compareGroups(a.t.group || OTHER_GROUP, b.t.group || OTHER_GROUP);
+        if (g !== 0) return g;
+        const ia = this._orderIndex(a.t.member), ib = this._orderIndex(b.t.member);
+        if (ia !== ib) return ia - ib;
+        return a.t.member.localeCompare(b.t.member, "ja");
+      });
+
+    const heading = ce("div", "group-heading");
+    heading.textContent = matched.length > 0 ? `絞り込み: ${matched.length}人` : "絞り込み";
+    el.appendChild(heading);
+    for (const { t } of matched) el.appendChild(this.buildMemberItem(t));
+    if (matched.length === 0) {
+      const hint = ce("div", "hint");
+      hint.textContent = "一致するメンバーがいません";
       el.appendChild(hint);
     }
   },
@@ -347,13 +440,16 @@ export const Sidebar = {
     item.appendChild(meta);
 
     if (this.editMode) {
-      // 「表示設定」中のみ並び替えできるようにする(通常時の誤ドラッグを防ぐ)
-      this._attachDragHandlers(item, t.member);
+      // 「表示設定」中のみ並び替えできるようにする(通常時の誤ドラッグを防ぐ)。
+      // 絞り込み中は並び替えない(一部だけ並んだ順で保存すると、全体の並び順が崩れるため)
+      if (!this.filterText) {
+        this._attachDragHandlers(item, t.member);
 
-      const handle = ce("span", "member-drag-handle");
-      handle.textContent = "⠿";
-      handle.title = "ドラッグして並び替え";
-      item.insertBefore(handle, item.firstChild);
+        const handle = ce("span", "member-drag-handle");
+        handle.textContent = "⠿";
+        handle.title = "ドラッグして並び替え";
+        item.insertBefore(handle, item.firstChild);
+      }
 
       const hideBtn = ce("button", "member-hide-btn");
       hideBtn.type = "button";
@@ -385,5 +481,64 @@ export const Sidebar = {
       if (sel) el.setAttribute("aria-current", "true");
       else el.removeAttribute("aria-current");
     });
+    this._updateToggleLabel();
+    // 狭いウィンドウで一覧から選んだら閉じる。キーボードで選んだときは、
+    // 隠れる一覧にフォーカスを残さないよう開くボタンへ戻す
+    this.closeDrawer({ restoreFocus: qs("#sidebar").contains(document.activeElement) });
+  },
+
+  // --- 狭いウィンドウでの折りたたみ ------------------------------------------
+  // 一覧は本文の上に重ねて開く。選択中のメンバー名のボタン(#memberToggleBtn)で開閉し、
+  // メンバーを選ぶ・背景を押す・Esc で閉じる。広いウィンドウでは常に表示し、開閉の状態は使わない
+  _initDrawer() {
+    this._narrowMql = window.matchMedia(this.NARROW_QUERY);
+    qs("#memberToggleBtn").addEventListener("click", () => {
+      if (this.drawerOpen) this.closeDrawer({ restoreFocus: true });
+      else this.openDrawer();
+    });
+    qs("#sidebarBackdrop").addEventListener("click", () => this.closeDrawer({ restoreFocus: true }));
+    // 広げたら開閉の状態を下ろす(本文の操作を止めたままにしない)
+    this._narrowMql.addEventListener("change", () => {
+      if (!this._narrowMql.matches) this.closeDrawer();
+    });
+    this._updateToggleLabel();
+  },
+
+  isNarrow() {
+    return !!(this._narrowMql && this._narrowMql.matches);
+  },
+
+  openDrawer() {
+    if (!this.isNarrow() || this.drawerOpen) return;
+    this.drawerOpen = true;
+    qs("#body").classList.add("sidebar-open");
+    qs("#memberToggleBtn").setAttribute("aria-expanded", "true");
+    qs("#memberToggleBtn").title = "メンバー一覧を閉じる";
+    // 開いている間は背後の本文を操作できないようにする(Tab で一覧の外へ出ない)
+    qs("#main").inert = true;
+    // 選択中のメンバー(無ければ先頭)にフォーカスを移し、見える位置へ
+    const target = qs("#memberList .member-item.selected") || qs("#memberList .member-item") || qs("#memberEditBtn");
+    if (target) {
+      target.focus();
+      target.scrollIntoView({ block: "nearest" });
+    }
+  },
+
+  // 閉じたら true を返す(開いていなければ何もしない)
+  closeDrawer({ restoreFocus = false } = {}) {
+    if (!this.drawerOpen) return false;
+    this.drawerOpen = false;
+    qs("#body").classList.remove("sidebar-open");
+    qs("#main").inert = false;
+    const btn = qs("#memberToggleBtn");
+    btn.setAttribute("aria-expanded", "false");
+    btn.title = "メンバー一覧を開く";
+    if (restoreFocus && this.isNarrow()) btn.focus();
+    return true;
+  },
+
+  _updateToggleLabel() {
+    const name = qs("#memberToggleName");
+    if (name) name.textContent = this.selectedMember || "メンバーを選択";
   },
 };

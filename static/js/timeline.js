@@ -5,6 +5,11 @@
 import { qs, ce, escapeHtml, fetchJson, toast, isAbortError, dateKey, formatDateSep, isDevMode, highlightTerms as applyHighlight } from "./utils.js";
 import { applyNicknamePlaceholder } from "./display-prefs.js";
 
+// メッセージの位置 a が b より後か。並びは (ts, msg_id) 順(同じ秒の中は msg_id 順)
+function isAfterPos(a, b) {
+  return a.ts > b.ts || (a.ts === b.ts && a.msg_id > b.msg_id);
+}
+
 export const Timeline = {
   member: null,
   loadingOlder: false,
@@ -15,6 +20,14 @@ export const Timeline = {
   MAX_DOM_ROWS: 400,   // これを超えたら反対側を間引く
   TRIM_TO: 250,
   highlightTerms: [],  // 検索結果から飛んできたときに本文中で強調する語
+  // 選択中のメンバーについて、保存済みの最新メッセージとして確認した位置 {ts, msg_id}(読み込み済みの範囲に限らない)。
+  // 新着の判定の基準にする。メンバーを切り替えたら消し、同じメンバー内のジャンプでは引き継ぐ。未確認なら null
+  latestKnown: null,
+  // 基準より後のメッセージが追加されたと確認したか(新着あり)。基準と同じく、同じメンバー内のジャンプでは引き継ぐ
+  hasNewer: false,
+  _checkingNewer: null, // 確認中の {gen, promise}(同じ確認を重ねないため)
+  _newerInFlight: null, // 最後に始めた loadNewer の Promise(取り込み完了時に終わるのを待つため)
+  _empty: false,        // 選択中のメンバーにメッセージが1件も無いと確認したか
 
   el: null,
   // 表示の世代。reset のたびに進める。応答が届いた時点で世代が変わっていれば(別のメンバーに切り替えた・
@@ -134,6 +147,11 @@ export const Timeline = {
     this._gen++;
     if (this._abort) this._abort.abort();
     this._abort = new AbortController();
+    if (member !== this.member) {
+      this.latestKnown = null;
+      this._setHasNewer(false);
+    }
+    this._empty = false;
     this.member = member;
     this.loadingOlder = false;
     this.loadingNewer = false;
@@ -142,6 +160,7 @@ export const Timeline = {
     this.el.innerHTML = "";
     this._globalLastDateKey = null;
     this._stickToBottom = false;
+    this._lastScrollTop = 0;
     this._bottomRo.disconnect();
     qs("#emptyState").classList.add("hidden");
     this.el.classList.remove("hidden");
@@ -152,8 +171,98 @@ export const Timeline = {
   // 途中だった応答が後から届いても描画されない
   clear() {
     this.reset(null);
+    this._updateScrollBottomBtn();
     this.el.classList.add("hidden");
     qs("#emptyState").classList.remove("hidden");
+  },
+
+  // 最新の基準を msg まで進める({ts, msg_id} の順で後ろにあるときだけ。戻すことはない)。
+  // isLatest: msg が保存済みの最新だと分かっているか。基準が未確認のときに、最新とは限らない
+  // 位置(ジャンプ先のページの末尾など)を基準にすると、それより後の既存のメッセージを新着と誤るので、
+  // 未確認の間は isLatest のときだけ設定する
+  // 最新と分かった位置を基準にしたら、基準より後のメッセージは無いので新着ありの状態も下ろす
+  _noteLatest(msg, isLatest = false) {
+    if (!msg) return;
+    const k = this.latestKnown;
+    if (!k) {
+      if (isLatest) {
+        this.latestKnown = { ts: msg.ts, msg_id: msg.msg_id };
+        this._setHasNewer(false);
+      }
+      return;
+    }
+    if (isAfterPos(msg, k)) this.latestKnown = { ts: msg.ts, msg_id: msg.msg_id };
+    if (isLatest) this._setHasNewer(false);
+  },
+
+  // 新着ありの状態を切り替える。表示(「最新へ」ボタンの文言など)はここから更新する
+  _setHasNewer(v) {
+    if (this.hasNewer === v) return;
+    this.hasNewer = v;
+    this._updateScrollBottomBtn();
+  },
+
+  // 選択中のメンバーに、基準(latestKnown)より後のメッセージが追加されたかを確かめ、
+  // あれば新着ありにする。新着の有無を返す(確かめられなかったときは false)。
+  // 確認中にもう一度呼ばれたら、同じ確認の結果を返す(同じ取得を重ねない)。
+  // 応答が届いたときに表示の世代が変わっていれば(メンバー切り替え・ジャンプ)、その結果は捨てる
+  checkForNewer() {
+    if (!this.member) return Promise.resolve(false);
+    if (this.hasNewer) return Promise.resolve(true);
+    if (this._checkingNewer && this._checkingNewer.gen === this._gen) return this._checkingNewer.promise;
+    const gen = this._gen;
+    const promise = this._checkForNewer(gen).finally(() => {
+      if (this._checkingNewer && this._checkingNewer.promise === promise) this._checkingNewer = null;
+    });
+    this._checkingNewer = { gen, promise };
+    return promise;
+  },
+
+  async _checkForNewer(gen) {
+    const member = this.member;
+    const signal = this._signal();
+    const base = this.latestKnown;
+    let url;
+    if (base) {
+      url = `/api/messages?member=${encodeURIComponent(member)}&after=${base.ts}&after_id=${base.msg_id}&limit=1`;
+    } else if (this._empty) {
+      // メッセージが1件も無いメンバー: 1件でも増えていれば新着
+      url = `/api/messages?member=${encodeURIComponent(member)}&limit=1`;
+    } else {
+      // 基準を確認できていない(読み込み中、またはジャンプ時の最新の取得に失敗した)。
+      // 判定できないので、基準の取得だけやり直す
+      if (this.el.querySelector(".msg-row")) await this._fetchLatestKnown(member, gen, signal);
+      return false;
+    }
+    try {
+      const data = await fetchJson(url, { signal });
+      if (gen !== this._gen) return false;
+      const msgs = data.messages || [];
+      const found = msgs[msgs.length - 1];
+      // 確認中に読み込みで基準が進んでいたら、その分は新着に数えない
+      const now = this.latestKnown;
+      const isNew = !!found && (!now || isAfterPos(found, now));
+      if (isNew) this._setHasNewer(true);
+      return isNew;
+    } catch (e) {
+      if (gen !== this._gen || isAbortError(e)) return false;
+      console.error(e);
+      return false;
+    }
+  },
+
+  // ジャンプで開いたときなど、最新ページを読み込んでいない場合に最新の1件を取得して基準にする。
+  // 失敗しても表示は続ける(基準は未確認のまま)
+  async _fetchLatestKnown(member, gen, signal) {
+    try {
+      const data = await fetchJson(`/api/messages?member=${encodeURIComponent(member)}&limit=1`, { signal });
+      if (gen !== this._gen) return;
+      const msgs = data.messages || [];
+      this._noteLatest(msgs[msgs.length - 1], true);
+    } catch (e) {
+      if (gen !== this._gen || isAbortError(e)) return;
+      console.error(e);
+    }
   },
 
   // 末尾表示中に遅延読み込み画像が展開されても最下部に追従させる
@@ -166,18 +275,25 @@ export const Timeline = {
   // tsは「同じ秒」に複数メッセージが存在すると重複しうるため、ts一致だけで
   // ジャンプ先を探すと別のメッセージにマッチすることがある
   // (呼び出し元がmsg_idを持たない場合=カレンダーからのジャンプ等のみnull)。
-  async loadInitial(member, jumpTs, jumpMsgId = null) {
+  // latestData: 取得済みの最新ページ(/api/messages の応答)。渡すと取得せずにそれを表示する
+  // (「最新へ」ボタンで、取得に成功してから表示を入れ替えるため)。jumpTs が null のときだけ使う
+  async loadInitial(member, jumpTs, jumpMsgId = null, latestData = null) {
     // 遅延importで循環参照(message-render.js -> timeline.js)を避けつつ利用する
     const { buildDateSep, buildMessageRow } = await import("./message-render.js");
     this.reset(member);
     const gen = this._gen;
     const signal = this._signal();
     this.el.innerHTML = `<div class="load-sentinel">読み込み中...</div>`;
+    // ジャンプでは最新ページを読まないので、基準が未確認なら最新の1件を並行して取得する
+    // (同じメンバー内のジャンプで基準を確認済みなら引き継ぐ)。エラーは中で処理する
+    if (jumpTs != null && !this.latestKnown) this._fetchLatestKnown(member, gen, signal);
     try {
       let data;
       if (jumpTs != null) {
         // ジャンプ先の少し前から読み込む
         data = await fetchJson(`/api/messages?member=${encodeURIComponent(member)}&before=${jumpTs + 1}&limit=${this.PAGE_SIZE}`, { signal });
+      } else if (latestData) {
+        data = latestData;
       } else {
         data = await fetchJson(`/api/messages?member=${encodeURIComponent(member)}&limit=${this.PAGE_SIZE}`, { signal });
       }
@@ -188,6 +304,8 @@ export const Timeline = {
         this.el.innerHTML = `<div class="load-sentinel">メッセージがありません</div>`;
         this.hasMoreOlder = false;
         this.hasMoreNewer = false;
+        this._empty = true;
+        this._setHasNewer(false);
         return;
       }
       if (msgs.length < this.PAGE_SIZE) {
@@ -207,6 +325,8 @@ export const Timeline = {
           } else {
             this.hasMoreNewer = false;
           }
+          // 続きが無ければ末尾の行が最新
+          this._noteLatest(newer.messages?.length ? newer.messages[newer.messages.length - 1] : msgs[msgs.length - 1], !this.hasMoreNewer);
         } catch (e) {
           if (gen !== this._gen || isAbortError(e)) return;
           console.error(e);
@@ -233,6 +353,7 @@ export const Timeline = {
         requestAnimationFrame(() => this.scrollToMsgId(jumpMsg.msg_id));
       } else {
         this.hasMoreNewer = false; // 最新から読んでいるので「新しい方向」はもうない
+        this._noteLatest(msgs[msgs.length - 1], true);
         this._stickToBottom = true;
         requestAnimationFrame(() => { this.el.scrollTop = this.el.scrollHeight; });
       }
@@ -319,8 +440,14 @@ export const Timeline = {
       this.loadNewer();
     }
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 200;
-    qs("#scrollBottomBtn").classList.toggle("hidden", nearBottom);
-    this._stickToBottom = nearBottom;
+    this._updateScrollBottomBtn();
+    // 末尾追従は、上へスクロールしたときだけ外す。画像・動画の読み込みで行が伸びると、
+    // ブラウザの位置補正でもスクロールイベントが来て一時的に末尾から離れることがあり、
+    // 距離だけで判定すると操作していないのに追従が切れて、開いたときに最下部まで行かない
+    const prevTop = this._lastScrollTop;
+    this._lastScrollTop = el.scrollTop;
+    if (nearBottom) this._stickToBottom = true;
+    else if (el.scrollTop < prevTop) this._stickToBottom = false;
 
     // スクロールが止まっている間は更新不要なので、rAFで1フレームあたり1回に間引く
     if (!this._stickyRafPending) {
@@ -391,36 +518,51 @@ export const Timeline = {
     }
   },
 
-  async loadNewer() {
+  // 追加した件数を返す(何も追加しなかったときは0)。
+  // followBottom: 末尾に留まっているなら追加後に末尾へ寄せる。留まっているかは通信開始時ではなく、
+  // 行を追加する直前の状態で決める(通信中に上へスクロールした人の位置を動かさないため)
+  // 読み込み中に呼ばれたら何もせず0を返す(終わるのを待ちたいときは _newerInFlight を待つ)
+  loadNewer(opts = {}) {
+    if (this.loadingNewer) return Promise.resolve(0);
+    const p = this._loadNewer(opts);
+    this._newerInFlight = p;
+    return p;
+  },
+
+  async _loadNewer({ followBottom = false } = {}) {
     const gen = this._gen;
     const signal = this._signal();
-    if (this.loadingNewer) return;
     this.loadingNewer = true;
     try {
       const { buildDateSep, buildMessageRow } = await import("./message-render.js");
-      if (gen !== this._gen) return;
+      if (gen !== this._gen) return 0;
       const rows = this.el.querySelectorAll(".msg-row");
-      if (rows.length === 0) return;
+      if (rows.length === 0) return 0;
       const lastRow = rows[rows.length - 1];
       const newestTs = Number(lastRow.dataset.ts);
       const newestId = Number(lastRow.dataset.msgId);
       const data = await fetchJson(`/api/messages?member=${encodeURIComponent(this.member)}&after=${newestTs}&after_id=${newestId}&limit=${this.PAGE_SIZE}`, { signal });
-      if (gen !== this._gen) return; // 別の表示に切り替わった(古い行を混ぜない)
+      if (gen !== this._gen) return 0; // 別の表示に切り替わった(古い行を混ぜない)
       const msgs = data.messages || [];
-      if (msgs.length === 0) {
-        this.hasMoreNewer = false;
-        return;
-      }
-      if (msgs.length < this.PAGE_SIZE) this.hasMoreNewer = false;
+      // 1ページ分ちょうど届いたときは続きがありうる。最新まで読み込み済みの状態(false)から
+      // 取り込み中の追従で呼ばれた場合も、続きを読めるよう true に戻す
+      this.hasMoreNewer = msgs.length >= this.PAGE_SIZE;
+      if (msgs.length === 0) return 0;
+      const follow = followBottom && this._stickToBottom;
       // appendBatch は this._globalLastDateKey (タイムライン末尾の日付) を使うので、
       // 末尾に追記する場合はリセット不要(そのまま続きとして比較される)
       const lastKey = dateKey(Number(lastRow.dataset.ts));
       this._globalLastDateKey = lastKey;
       this.appendBatch(msgs, "bottom", buildDateSep, buildMessageRow);
+      // 読み込んだ分だけ基準を進める(続きが無ければ末尾が最新)
+      this._noteLatest(msgs[msgs.length - 1], !this.hasMoreNewer);
+      if (follow) this.el.scrollTop = this.el.scrollHeight;
       this.trimIfNeeded("top", buildDateSep);
+      return msgs.length;
     } catch (e) {
-      if (gen !== this._gen || isAbortError(e)) return;
+      if (gen !== this._gen || isAbortError(e)) return 0;
       console.error(e);
+      return 0;
     } finally {
       if (gen === this._gen) this.loadingNewer = false;
     }
@@ -430,13 +572,39 @@ export const Timeline = {
   // 読み込み済み(hasMoreNewer=false)の場合だけ新着メッセージを取り込む。
   // 過去ログを閲覧中(末尾から離れている)のユーザーの位置を勝手に動かさないため、
   // 条件を満たさない場合は何もしない(通常のloadNewerページングと競合しないよう
-  // loadingNewer中もスキップする)。
+  // loadingNewer中もスキップする)。末尾へ寄せるかは行を追加する直前に loadNewer が決めるので、
+  // 通信中に上へスクロールした場合はその位置を保つ。
+  // 新着が1ページ分を超える場合は、末尾に留まっている間は最新に届くまで続けて読む。
   async refreshIfAtBottom() {
     if (!this.member || !this._stickToBottom || this.hasMoreNewer || this.loadingNewer) return;
     const rows = this.el.querySelectorAll(".msg-row");
     if (rows.length === 0) return;
-    await this.loadNewer();
-    requestAnimationFrame(() => { this.el.scrollTop = this.el.scrollHeight; });
+    const gen = this._gen;
+    for (;;) {
+      const added = await this.loadNewer({ followBottom: true });
+      // 途中で上へスクロールした場合は続きを読まない(hasMoreNewer=true が残るので、
+      // 下へスクロールすれば通常のページングで読まれる)
+      if (gen !== this._gen || added < this.PAGE_SIZE || !this._stickToBottom) break;
+    }
+  },
+
+  // 取り込みの途中経過・完了時に呼ぶ。最新まで読み込み済みで末尾を表示中なら、新着を末尾に足して追従する。
+  // そうでなければ(過去ログを表示中・ジャンプ先を表示中など)表示も位置も変えず、新着の有無だけ確かめる。
+  // 別のタブを開いている間もタイムラインは隠れているだけで位置を保つので、同じ扱いでよい。
+  // final: 取り込みの完了時。前回の途中経過で始めた読み込みがまだ終わっていなければ、終わるのを待ってから
+  // 判断する(待たないと、その読み込みの後にコミットされた最後の分を取りこぼす。完了後は次の呼び出しが無い)
+  async refreshForIngest({ final = false } = {}) {
+    if (!this.member) return;
+    if (final && this.loadingNewer && this._newerInFlight) {
+      const gen = this._gen;
+      await this._newerInFlight;
+      if (gen !== this._gen) return;
+    }
+    if (this._stickToBottom && !this.hasMoreNewer && this.el.querySelector(".msg-row")) {
+      await this.refreshIfAtBottom();
+    } else {
+      await this.checkForNewer();
+    }
   },
 
   _dedupeDateSeps() {
@@ -514,9 +682,45 @@ export const Timeline = {
     }
   },
 
-  scrollToBottomAndResync() {
-    if (this.member) {
-      this.loadInitial(this.member, null);
+  // 「最新へ」ボタン。最新ページを取得し、成功してから表示を入れ替えて末尾へ移動する
+  // (先に表示を消すと、取得に失敗したときに読んでいた位置が失われる)。
+  // 失敗したら位置もボタンの表示もそのままにし、もう一度押せるようにする。取得中に押しても取得を重ねない
+  async scrollToBottomAndResync() {
+    if (!this.member || this._loadingLatest) return;
+    const member = this.member;
+    const gen = this._gen;
+    const btn = qs("#scrollBottomBtn");
+    this._loadingLatest = true;
+    btn.setAttribute("aria-busy", "true");
+    try {
+      const data = await fetchJson(`/api/messages?member=${encodeURIComponent(member)}&limit=${this.PAGE_SIZE}`, { signal: this._signal() });
+      if (gen !== this._gen) return; // 取得中に別のメンバー・別の位置へ移った
+      // 新着ありは、loadInitial が最新を基準にした時点で下ろされる
+      await this.loadInitial(member, null, null, data);
+    } catch (e) {
+      if (gen !== this._gen || isAbortError(e)) return;
+      console.error(e);
+      toast("最新のメッセージを読み込めませんでした: " + e.message, true);
+    } finally {
+      this._loadingLatest = false;
+      btn.removeAttribute("aria-busy");
     }
+  },
+
+  // 「最新へ」ボタンの表示を、新着の有無と位置に合わせる。
+  // 新着が無ければ末尾付近では隠す。新着があれば、読み込み済みの範囲の末尾にいても表示を続ける
+  // (ジャンプ先のページの末尾などでも新着に気づけるように。実際の最新を読み込めば新着ありは下りる)
+  _updateScrollBottomBtn() {
+    const btn = qs("#scrollBottomBtn");
+    const el = this.el;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 200;
+    btn.classList.toggle("hidden", !this.member || (nearBottom && !this.hasNewer));
+    // 文言はスクロールのたびに書き換えず、新着の有無が変わったときだけ更新する
+    if (btn.classList.contains("has-newer") === this.hasNewer && btn.dataset.labelled) return;
+    btn.dataset.labelled = "1";
+    btn.classList.toggle("has-newer", this.hasNewer);
+    btn.textContent = this.hasNewer ? "新着あり ↓" : "↓";
+    btn.setAttribute("aria-label", this.hasNewer ? "新着メッセージがあります。最新のメッセージへ" : "最新のメッセージへ");
+    btn.title = this.hasNewer ? "新着あり" : "最新へ";
   },
 };

@@ -7,6 +7,29 @@ import { applyNicknamePlaceholderHtml } from "./display-prefs.js";
 import { Sidebar } from "./sidebar.js";
 import { MainTabs } from "./main-tabs.js";
 
+// "YYYY-MM-DD" → {y, m, d}
+function parseYmd(s) {
+  const [y, m, d] = s.split("-").map(Number);
+  return { y, m, d };
+}
+const fmtDay = ({ y, m, d }) => `${y}年${m}月${d}日`;
+const lastDayOfMonth = (y, m) => new Date(y, m, 0).getDate();
+
+// 検索の期間 from/to ("YYYY-MM-DD"、未指定は空文字) を読みやすい文に直す。
+// ちょうど1か月・1年なら「2026年11月」「2026年」とまとめる
+export function formatPeriod(from, to) {
+  if (!from && !to) return "全期間";
+  if (from && !to) return `${fmtDay(parseYmd(from))}以降`;
+  if (!from && to) return `${fmtDay(parseYmd(to))}まで`;
+  const a = parseYmd(from), b = parseYmd(to);
+  if (from === to) return fmtDay(a);
+  if (a.y === b.y && a.d === 1) {
+    if (a.m === b.m && b.d === lastDayOfMonth(b.y, b.m)) return `${a.y}年${a.m}月`;
+    if (a.m === 1 && b.m === 12 && b.d === 31) return `${a.y}年`;
+  }
+  return `${fmtDay(a)}〜${fmtDay(b)}`;
+}
+
 export const Search = {
   PAGE_SIZE: 100,
 
@@ -29,6 +52,118 @@ export const Search = {
       // 日本語入力の変換を確定する Enter では検索しない
       if (e.key === "Enter" && !isImeComposing(e)) this.run();
     });
+    this._initFilter();
+  },
+
+  // --- 絞り込み(期間) -------------------------------------------------------
+  // 期間の入力は「絞り込み」ボタンの小窓にまとめる。指定中はボタンに期間を出す。
+  // 小窓は、検索する・ボタンを押し直す・外を押す・Esc で閉じる
+  _initFilter() {
+    qs("#searchFilterBtn").addEventListener("click", () => {
+      if (this.isFilterOpen()) this.closeFilter({ restoreFocus: true });
+      else this.openFilter();
+    });
+    qs("#searchFilterClear").addEventListener("click", () => {
+      qs("#searchFrom").value = "";
+      qs("#searchTo").value = "";
+      this._onFilterChange();
+      qs("#searchFrom").focus();
+    });
+    qs("#searchFilterApply").addEventListener("click", () => this._applyFilter());
+    for (const id of ["#searchFrom", "#searchTo"]) {
+      qs(id).addEventListener("change", () => this._onFilterChange());
+      qs(id).addEventListener("input", () => this._onFilterChange());
+      qs(id).addEventListener("keydown", (e) => {
+        if (e.key === "Enter") { e.preventDefault(); this._applyFilter(); }
+      });
+    }
+    // 小窓の外を押したら閉じる(ボタン自体はボタンの処理に任せる)
+    document.addEventListener("mousedown", (e) => {
+      if (this.isFilterOpen() && !qs("#searchFilterWrap").contains(e.target)) this.closeFilter();
+    });
+    this._updateFilterBtn();
+  },
+
+  isFilterOpen() {
+    return !qs("#searchFilterPanel").classList.contains("hidden");
+  },
+
+  openFilter() {
+    qs("#searchFilterPanel").classList.remove("hidden");
+    qs("#searchFilterBtn").setAttribute("aria-expanded", "true");
+    qs("#searchFrom").focus();
+  },
+
+  // 閉じたら true を返す(開いていなければ何もしない)
+  closeFilter({ restoreFocus = false } = {}) {
+    if (!this.isFilterOpen()) return false;
+    qs("#searchFilterPanel").classList.add("hidden");
+    qs("#searchFilterBtn").setAttribute("aria-expanded", "false");
+    if (restoreFocus) qs("#searchFilterBtn").focus();
+    return true;
+  },
+
+  // 開始日が終了日より後なら、その旨の文を返す(問題なければ null)
+  _periodError(from, to) {
+    return from && to && from > to ? "開始日が終了日より後になっています" : null;
+  },
+
+  _onFilterChange() {
+    const err = this._periodError(qs("#searchFrom").value, qs("#searchTo").value);
+    const errEl = qs("#searchFilterError");
+    // 入力し直して直ったら消す(新たな誤りは「この条件で検索」で知らせる)
+    if (!err) errEl.classList.add("hidden");
+    this._updateFilterBtn();
+  },
+
+  _updateFilterBtn() {
+    const from = qs("#searchFrom").value, to = qs("#searchTo").value;
+    const btn = qs("#searchFilterBtn");
+    const active = !!(from || to);
+    btn.classList.toggle("active", active);
+    btn.textContent = active ? `絞り込み: ${formatPeriod(from, to)}` : "絞り込み";
+    btn.title = active ? `期間: ${formatPeriod(from, to)}` : "期間で絞り込む";
+  },
+
+  // 「この条件で検索」。検索語があれば検索し、無ければ小窓を閉じて検索語の入力へ戻る
+  _applyFilter() {
+    const err = this._periodError(qs("#searchFrom").value, qs("#searchTo").value);
+    if (err) {
+      const errEl = qs("#searchFilterError");
+      errEl.textContent = err;
+      errEl.classList.remove("hidden");
+      return;
+    }
+    if (qs("#searchInput").value.trim()) {
+      this.run();
+    } else {
+      this.closeFilter();
+      qs("#searchInput").focus();
+    }
+  },
+
+  // 表示中の結果を出した検索の条件を、結果の上に出す
+  _showConditions({ q, member, from, to }) {
+    const el = qs("#searchConditions");
+    el.innerHTML = "";
+    const parts = [
+      { text: `「${q}」`, cls: "sc-query" },
+      { text: member || "全メンバー" },
+      { text: formatPeriod(from, to) },
+    ];
+    parts.forEach((p, i) => {
+      if (i > 0) {
+        const sep = ce("span", "sc-sep");
+        sep.textContent = "・";
+        sep.setAttribute("aria-hidden", "true");
+        el.appendChild(sep);
+      }
+      const s = ce("span", "sc-item" + (p.cls ? " " + p.cls : ""));
+      s.textContent = p.text;
+      el.appendChild(s);
+    });
+    el.setAttribute("aria-label", `検索条件: ${q}、${member || "全メンバー"}、${formatPeriod(from, to)}`);
+    el.classList.remove("hidden");
   },
 
   async run() {
@@ -42,6 +177,15 @@ export const Search = {
     }
     const from = qs("#searchFrom").value;
     const to = qs("#searchTo").value;
+    const periodErr = this._periodError(from, to);
+    if (periodErr) {
+      toast(periodErr, true);
+      this.openFilter();
+      return;
+    }
+    // 小窓の中から検索したときは、隠れる小窓にフォーカスを残さずボタンへ戻す
+    this.closeFilter({ restoreFocus: qs("#searchFilterPanel").contains(document.activeElement) });
+    this._showConditions({ q, member, from, to });
 
     const params = new URLSearchParams();
     params.set("q", q);
